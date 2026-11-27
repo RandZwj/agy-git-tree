@@ -1,0 +1,18 @@
+{
+  "name": "agy-git-tree",
+  "displayName": "Git Tree",
+  "version": "1.0.0",
+  "description": "Native-style multi-repo Git workbench for Antigravity: interactive commit graph, working tree diff viewer, safe Git actions, worktrees, and HEAD drift monitor.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "RandZwj",
+    "url": "https://github.com/RandZwj"
+  },
+  "homepage": "https://github.com/RandZwj/agy-git-tree",
+  "repository": "https://github.com/RandZwj/agy-git-tree",
+  "suggestedPrompts": [
+    "Open the Git Tree panel",
+    "Review current working tree Git diff",
+    "Inspect recent commits and branch graph"
+  ]
+}

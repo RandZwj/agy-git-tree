@@ -1,0 +1,274 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import {
+  cherryPickCommit,
+  commitChanges,
+  computeGraphLayout,
+  createBranch,
+  deleteBranch,
+  discardWorkingFile,
+  discoverRepos,
+  fetchRepo,
+  getBranches,
+  getCommitDetail,
+  getCommitFileDiff,
+  getCommitGraph,
+  getRepoSummary,
+  getWorkingChanges,
+  getWorkingFileDiff,
+  getWorktrees,
+  mergeBranch,
+  pullRepo,
+  pushRepo,
+  resolveRepoContext,
+  stageFiles,
+  stashAction,
+  switchBranch,
+  undoLastCommitSoft,
+  unstageFiles,
+} from '../sidecars/panel/git-service.mjs';
+
+function git(cwd, args) {
+  return execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test User',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test User',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  }).trim();
+}
+
+describe('git-tree git-service test suite', () => {
+  let baseTmp;
+  let bareRemote;
+  let workspaceDir;
+  let repoA;
+  let repoB;
+  let worktreeDir;
+  let trashDir;
+  let mergeCommitHash;
+  let cherrySourceHash;
+
+  before(() => {
+    baseTmp = mkdtempSync(join(tmpdir(), 'git-tree-test-'));
+    bareRemote = join(baseTmp, 'remote.git');
+    workspaceDir = join(baseTmp, 'workspace');
+    repoA = join(workspaceDir, 'service-java');
+    repoB = join(workspaceDir, 'scripts-py');
+    worktreeDir = join(baseTmp, 'wt-hotfix');
+    trashDir = join(baseTmp, 'trash');
+    process.env.GIT_TREE_TRASH_DIR = trashDir;
+
+    mkdirSync(bareRemote, { recursive: true });
+    mkdirSync(repoA, { recursive: true });
+    mkdirSync(repoB, { recursive: true });
+    mkdirSync(join(workspaceDir, 'docs-plain'), { recursive: true });
+    mkdirSync(join(workspaceDir, 'node_modules', 'fake-pkg'), { recursive: true });
+
+    // Initialize bare remote
+    git(bareRemote, ['init', '--bare', '--initial-branch=main']);
+
+    // Repo A: clone-like setup with main + feature branch + merge + tag + worktree
+    git(repoA, ['init', '--initial-branch=main']);
+    git(repoA, ['remote', 'add', 'origin', bareRemote]);
+    writeFileSync(join(repoA, 'README.md'), '# Java Service\nline2\n', 'utf8');
+    git(repoA, ['add', 'README.md']);
+    git(repoA, ['commit', '-m', 'chore: initial commit']);
+    git(repoA, ['push', '-u', 'origin', 'main']);
+    git(repoA, ['tag', 'v0.1.0']);
+
+    // Feature branch + merge commit
+    git(repoA, ['switch', '-c', 'feat/order']);
+    writeFileSync(join(repoA, '中文 目录 文件.txt'), 'hello\nworld\n', 'utf8');
+    git(repoA, ['add', '.']);
+    git(repoA, ['commit', '-m', 'feat: add order file']);
+    cherrySourceHash = git(repoA, ['rev-parse', 'HEAD']);
+
+    git(repoA, ['switch', 'main']);
+    writeFileSync(join(repoA, 'App.java'), 'class App {}\n', 'utf8');
+    git(repoA, ['add', 'App.java']);
+    git(repoA, ['commit', '-m', 'feat: add App.java']);
+    git(repoA, ['merge', '--no-ff', 'feat/order', '-m', 'merge: feat/order into main']);
+    mergeCommitHash = git(repoA, ['rev-parse', 'HEAD']);
+    git(repoA, ['push', 'origin', 'main']);
+
+    // Add a worktree
+    git(repoA, ['worktree', 'add', '-b', 'hotfix/v1', worktreeDir, 'main']);
+
+    // Repo B: sibling repo (with a second clone for pull/fetch testing)
+    git(repoB, ['init', '--initial-branch=main']);
+    git(repoB, ['remote', 'add', 'origin', bareRemote]);
+    git(repoB, ['fetch', 'origin']);
+    git(repoB, ['reset', '--hard', 'origin/main']);
+    git(repoB, ['branch', '--set-upstream-to=origin/main', 'main']);
+  });
+
+  after(() => {
+    delete process.env.GIT_TREE_TRASH_DIR;
+    rmSync(baseTmp, { recursive: true, force: true });
+  });
+
+  it('discovers multiple repos in parent workspace and ignores non-git/ignored dirs', async () => {
+    const repos = await discoverRepos([workspaceDir, `file://${worktreeDir}`]);
+    const names = repos.map((r) => r.name);
+    assert.ok(names.includes('service-java'));
+    assert.ok(names.includes('scripts-py'));
+    assert.ok(repos.some((r) => r.isWorktree));
+    assert.equal(repos.length, 3);
+  });
+
+  it('handles non-git directory gracefully', async () => {
+    const ctx = await resolveRepoContext(join(workspaceDir, 'docs-plain'));
+    assert.equal(ctx.isGitRepo, false);
+  });
+
+  it('computes multi-lane graph layout with merges, tags, search, and pagination', async () => {
+    const graph = await getCommitGraph(repoA, { ref: 'ALL', limit: 2, skip: 0 });
+    assert.equal(graph.commits.length, 2);
+    assert.equal(graph.hasMore, true);
+    assert.ok(graph.maxLanes >= 1);
+
+    const fullGraph = await getCommitGraph(repoA, { ref: 'ALL', limit: 50 });
+    const mergeNode = fullGraph.commits.find((c) => c.hash === mergeCommitHash);
+    assert.ok(mergeNode);
+    assert.equal(mergeNode.isMerge, true);
+    assert.ok(mergeNode.outEdges.length >= 2);
+
+    const filtered = await getCommitGraph(repoA, { ref: 'ALL', search: 'order' });
+    assert.ok(filtered.commits.some((c) => c.subject.includes('order')));
+
+    // Direct computeGraphLayout unit check
+    const synthetic = computeGraphLayout([
+      { hash: 'm1', parents: ['p1', 'p2'] },
+      { hash: 'p2', parents: ['p1'] },
+      { hash: 'p1', parents: [] },
+    ]);
+    assert.equal(synthetic.commits[0].isMerge, true);
+    assert.equal(synthetic.maxLanes, 2);
+  });
+
+  it('reads commit detail and file diff including Chinese/spaced names and >1200-line truncation', async () => {
+    const detail = await getCommitDetail(repoA, cherrySourceHash);
+    assert.equal(detail.files.length, 1);
+    assert.equal(detail.files[0].path, '中文 目录 文件.txt');
+
+    const diff = await getCommitFileDiff(repoA, cherrySourceHash, '中文 目录 文件.txt');
+    assert.equal(diff.binary, false);
+    assert.ok(diff.diff.includes('+hello'));
+
+    // Large untracked file truncation & binary detection
+    const bigLines = Array.from({ length: 1350 }, (_, i) => `line ${i}`).join('\n');
+    writeFileSync(join(repoA, 'big.txt'), bigLines, 'utf8');
+    writeFileSync(join(repoA, 'bin.dat'), Buffer.from([0x00, 0x01, 0x02, 0x03]));
+
+    const bigDiff = await getWorkingFileDiff(repoA, 'big.txt', 'untracked');
+    assert.equal(bigDiff.truncated, true);
+
+    const binDiff = await getWorkingFileDiff(repoA, 'bin.dat', 'untracked');
+    assert.equal(binDiff.binary, true);
+
+    rmSync(join(repoA, 'big.txt'));
+    rmSync(join(repoA, 'bin.dat'));
+  });
+
+  it('lists worktrees and branches accurately', async () => {
+    const wts = await getWorktrees(worktreeDir);
+    assert.equal(wts.length, 2);
+    assert.ok(wts.some((w) => w.isCurrent && w.branch === 'hotfix/v1'));
+    const branches = await getBranches(repoA);
+    assert.equal(branches.current, 'main');
+    assert.ok(branches.local.some((b) => b.name === 'feat/order'));
+  });
+
+  it('executes Tier 1-3 write operations end-to-end safely', async () => {
+    // Stage, unstage, stage again, commit & push from repoA
+    writeFileSync(join(repoA, '中文 目录 文件.txt'), 'hello\nworld\nline3\n', 'utf8');
+    writeFileSync(join(repoA, 'temp-untracked.txt'), 'scratch\n', 'utf8');
+
+    let changes = await getWorkingChanges(repoA);
+    assert.equal(changes.unstaged.length, 1);
+    assert.equal(changes.untracked.length, 1);
+
+    await stageFiles(repoA, ['中文 目录 文件.txt']);
+    changes = await getWorkingChanges(repoA);
+    assert.equal(changes.staged.length, 1);
+
+    await unstageFiles(repoA, ['中文 目录 文件.txt']);
+    changes = await getWorkingChanges(repoA);
+    assert.equal(changes.staged.length, 0);
+    assert.equal(changes.unstaged.length, 1);
+
+    // Discard untracked -> moves to trashDir
+    await discardWorkingFile(repoA, 'temp-untracked.txt', 'untracked');
+    assert.equal(existsSync(join(repoA, 'temp-untracked.txt')), false);
+    assert.ok(readdirSync(trashDir).length >= 1);
+
+    // Stage & commit & push
+    await stageFiles(repoA, 'ALL');
+    const commitRes = await commitChanges(repoA, 'feat: update chinese file', { pushAfter: true });
+    assert.equal(commitRes.ok, true);
+
+    // Repo B fetches & pulls
+    const fetchRes = await fetchRepo(repoB);
+    assert.equal(fetchRes.ok, true);
+    const pullRes = await pullRepo(repoB);
+    assert.equal(pullRes.ok, true);
+    assert.equal((await getRepoSummary(repoB)).head, (await getRepoSummary(repoA)).head);
+
+    // Soft undo HEAD~1 on repoB -> preserves staged changes
+    const undoRes = await undoLastCommitSoft(repoB);
+    assert.equal(undoRes.ok, true);
+    const afterUndo = await getWorkingChanges(repoB);
+    assert.equal(afterUndo.staged.length, 1);
+    await discardWorkingFile(repoB, '中文 目录 文件.txt', 'staged');
+
+    // Stash push & pop
+    writeFileSync(join(repoB, 'stash-me.txt'), 'stashed\n', 'utf8');
+    await stashAction(repoB, { action: 'push', message: 'wip' });
+    assert.equal((await getWorkingChanges(repoB)).untracked.length, 0);
+    await stashAction(repoB, { action: 'pop' });
+    assert.equal((await getWorkingChanges(repoB)).untracked.length, 1);
+    rmSync(join(repoB, 'stash-me.txt'));
+
+    // Create source branch with unique commit, then create target branch, cherry-pick, switch back, merge, delete (-d)
+    await createBranch(repoB, 'feat/cp-source');
+    writeFileSync(join(repoB, 'cherry.txt'), 'cherry-picked\n', 'utf8');
+    await stageFiles(repoB, ['cherry.txt']);
+    await commitChanges(repoB, 'feat: cherry source');
+    const cpHash = git(repoB, ['rev-parse', 'HEAD']);
+    await switchBranch(repoB, 'main');
+
+    await createBranch(repoB, 'feat/cp-test');
+    const cpRes = await cherryPickCommit(repoB, cpHash);
+    assert.equal(cpRes.ok, true);
+    assert.equal(existsSync(join(repoB, 'cherry.txt')), true);
+    await switchBranch(repoB, 'main');
+    const mergeRes = await mergeBranch(repoB, 'feat/cp-test');
+    assert.equal(mergeRes.ok, true);
+    const delRes = await deleteBranch(repoB, 'feat/cp-test');
+    assert.equal(delRes.ok, true);
+    await assert.rejects(() => deleteBranch(repoB, 'feat/cp-source'), /not fully merged/);
+  });
+
+  it('rejects flag/path injection and respects .git/index.lock', async () => {
+    await assert.rejects(() => getCommitGraph(repoA, { ref: '--exec=touch /tmp/pwn' }), /非法/);
+    await assert.rejects(() => getWorkingFileDiff(repoA, '../../etc/passwd', 'unstaged'), /越界/);
+    await assert.rejects(() => commitChanges(repoA, '   '), /请输入 Commit/);
+
+    const lockFile = join(repoA, '.git', 'index.lock');
+    writeFileSync(lockFile, '', 'utf8');
+    try {
+      await assert.rejects(() => stageFiles(repoA, 'ALL'), /index\.lock/);
+    } finally {
+      rmSync(lockFile, { force: true });
+    }
+  });
+});
