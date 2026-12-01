@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Git Tree</title>
-  <link rel="stylesheet" href="/styles.css?v=1.2.1">
+  <link rel="stylesheet" href="/styles.css?v=1.2.4">
   <script src="/preload.js"></script>
 </head>
 <body>
@@ -53,7 +53,8 @@
 
     <!-- Manual Folder Input Overlay -->
     <div id="path-input-bar" class="path-input-bar" hidden>
-      <input type="text" id="manual-path-input" placeholder="输入本地项目或 Git 仓库绝对路径..." autocomplete="off" />
+      <input type="text" id="manual-path-input" placeholder="输入或选择本地项目 / Git 仓库路径..." autocomplete="off" />
+      <button id="btn-browse-path" class="btn" title="浏览并选择本地目录">选择</button>
       <button id="btn-apply-path" class="btn btn-primary">添加</button>
       <button id="btn-cancel-path" class="icon-btn" title="取消">
         <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
@@ -292,10 +293,43 @@
       </div>
     </div>
 
+    <!-- Directory Picker Modal -->
+    <div id="dir-picker-modal" class="modal-overlay" hidden>
+      <div class="modal-box modal-picker">
+        <div class="modal-header modal-header-row">
+          <span class="modal-title">选择本地仓库目录</span>
+          <button id="btn-picker-close" class="icon-btn-xs" title="关闭">
+            <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 6 6 18"/><path d="m6 6 12 12"/>
+            </svg>
+          </button>
+        </div>
+        <div class="picker-toolbar">
+          <button id="btn-picker-up" class="btn btn-xs" title="返回上级目录">上级</button>
+          <button id="btn-picker-root" class="btn btn-xs" title="回到根目录">/</button>
+          <button id="btn-picker-home" class="btn btn-xs" title="前往用户主目录">~</button>
+          <button id="btn-picker-hidden" class="btn btn-xs" title="显示或隐藏以 . 开头的目录">.*</button>
+          <input type="text" id="picker-filter" class="picker-filter" placeholder="筛选子目录..." autocomplete="off" />
+        </div>
+        <div id="picker-breadcrumbs" class="picker-breadcrumbs"></div>
+        <div id="picker-notice" class="picker-notice" hidden></div>
+        <div id="picker-list" class="picker-list"></div>
+        <div class="modal-footer picker-footer">
+          <div class="picker-footer-left">
+            <span id="picker-current-badge" class="picker-git-tag" hidden>Git 仓库</span>
+          </div>
+          <div class="picker-footer-right">
+            <button id="btn-picker-cancel" class="btn btn-sm">取消</button>
+            <button id="btn-picker-select-current" class="btn btn-sm btn-primary">选择当前目录</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- Toast -->
     <div id="toast" class="toast" hidden></div>
   </div>
 
-  <script src="/app.js?v=1.2.1"></script>
+  <script src="/app.js?v=1.2.4"></script>
 </body>
 </html>

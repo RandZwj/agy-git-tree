@@ -8,7 +8,8 @@ import {
   renameSync,
   statSync,
 } from 'node:fs';
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -49,6 +50,8 @@ export function toLocalPath(uriOrPath) {
   if (!uriOrPath) return null;
   const str = String(uriOrPath).trim();
   if (!str) return null;
+  if (str === '~') return homedir();
+  if (str.startsWith('~/')) return resolve(homedir(), str.slice(2));
   if (str.startsWith('file://')) {
     try {
       return fileURLToPath(str);
@@ -404,23 +407,36 @@ export async function getRepoSummary(repoRoot) {
  * Discover all Git repositories across workspace roots, submodules, and depth-2 subdirectories.
  */
 export async function discoverRepos(workspaceRoots = [], extraRoots = []) {
-  const allInputs = [...workspaceRoots, ...extraRoots]
-    .map(toLocalPath)
-    .filter((p) => p && existsSync(p));
+  const candidates = [
+    ...(Array.isArray(workspaceRoots) ? workspaceRoots : []).map((raw) => ({
+      raw,
+      local: toLocalPath(raw),
+      isExtra: false,
+    })),
+    ...(Array.isArray(extraRoots) ? extraRoots : []).map((raw) => ({
+      raw,
+      local: toLocalPath(raw),
+      isExtra: true,
+    })),
+  ].filter((c) => c.local && existsSync(c.local));
 
-  const seenRoots = new Map(); // realpath -> displayPath
+  const seenRoots = new Map(); // realpath -> { displayPath, isExtra, sourceExtraRoot }
 
-  async function tryAddRepo(candidateDir, displayBase) {
+  async function tryAddRepo(candidateDir, displayBase, isExtra, sourceExtraRoot) {
     const ctx = await resolveRepoContext(candidateDir);
     if (!ctx.isGitRepo) return null;
     if (!seenRoots.has(ctx.repoRoot)) {
       const rel = displayBase ? relative(displayBase, ctx.repoRoot) : '';
-      seenRoots.set(ctx.repoRoot, rel && !rel.startsWith('..') ? rel : basename(ctx.repoRoot));
+      seenRoots.set(ctx.repoRoot, {
+        displayPath: rel && !rel.startsWith('..') ? rel : basename(ctx.repoRoot),
+        isExtra: Boolean(isExtra),
+        sourceExtraRoot: isExtra ? String(sourceExtraRoot || '') : '',
+      });
     }
     return ctx.repoRoot;
   }
 
-  for (const inputDir of allInputs) {
+  for (const { raw, local: inputDir, isExtra } of candidates) {
     let stat;
     try {
       stat = statSync(inputDir);
@@ -428,7 +444,7 @@ export async function discoverRepos(workspaceRoots = [], extraRoots = []) {
       continue;
     }
     const baseDir = stat.isDirectory() ? inputDir : resolve(inputDir, '..');
-    const directRoot = await tryAddRepo(baseDir, null);
+    const directRoot = await tryAddRepo(baseDir, null, isExtra, raw);
 
     // Check submodules if baseDir is a repo
     if (directRoot) {
@@ -437,7 +453,7 @@ export async function discoverRepos(workspaceRoots = [], extraRoots = []) {
         for (const line of stdout.split('\n')) {
           const m = line.trim().match(/^[+-U ]?[0-9a-f]+\s+(\S+)/);
           if (m) {
-            await tryAddRepo(join(directRoot, m[1]), directRoot);
+            await tryAddRepo(join(directRoot, m[1]), directRoot, isExtra, raw);
           }
         }
       } catch {
@@ -467,7 +483,7 @@ export async function discoverRepos(workspaceRoots = [], extraRoots = []) {
 
         const subDir = join(dir, entry.name);
         if (existsSync(join(subDir, '.git'))) {
-          await tryAddRepo(subDir, baseDir);
+          await tryAddRepo(subDir, baseDir, isExtra, raw);
         } else if (depth + 1 < 2) {
           queue.push({ dir: subDir, depth: depth + 1 });
         }
@@ -476,10 +492,15 @@ export async function discoverRepos(workspaceRoots = [], extraRoots = []) {
   }
 
   const summaries = await Promise.all(
-    Array.from(seenRoots.entries()).map(async ([repoRoot, displayPath]) => {
+    Array.from(seenRoots.entries()).map(async ([repoRoot, meta]) => {
       try {
         const s = await getRepoSummary(repoRoot);
-        return { ...s, displayPath };
+        return {
+          ...s,
+          displayPath: meta.displayPath,
+          isExtra: meta.isExtra,
+          sourceExtraRoot: meta.sourceExtraRoot,
+        };
       } catch {
         return null;
       }
@@ -1290,4 +1311,88 @@ export async function undoLastCommitSoft(repoRoot) {
     await runGit(root, ['reset', '--soft', 'HEAD~1']);
     return { ok: true, summary: await getRepoSummary(root) };
   });
+}
+
+/**
+ * Browse subdirectories for local repository selection.
+ * Falls back to filesystem root when the requested directory does not exist.
+ */
+export function browseDirectory(inputPath = '', { showHidden = false } = {}) {
+  const rootPath = parse(process.cwd()).root || '/';
+  const homePath = homedir();
+  const requestedPath = String(inputPath || '').trim();
+  const resolved = requestedPath ? toLocalPath(requestedPath) : null;
+
+  let currentPath = rootPath;
+  let fellBackToRoot = false;
+
+  if (resolved) {
+    try {
+      if (existsSync(resolved) && statSync(resolved).isDirectory()) {
+        currentPath = resolved;
+      } else {
+        fellBackToRoot = true;
+      }
+    } catch {
+      fellBackToRoot = true;
+    }
+  }
+
+  const parentCandidate = dirname(currentPath);
+  const parentPath = parentCandidate !== currentPath ? parentCandidate : null;
+
+  let isGitRepo = false;
+  try {
+    isGitRepo = existsSync(join(currentPath, '.git'));
+  } catch {}
+
+  const entries = [];
+  let permissionError = null;
+
+  try {
+    const dirEntries = readdirSync(currentPath, { withFileTypes: true });
+    for (const ent of dirEntries) {
+      if (ent.name === '.git') continue;
+      const isHidden = ent.name.startsWith('.');
+      if (isHidden && !showHidden) continue;
+
+      const fullPath = join(currentPath, ent.name);
+      let isDir = ent.isDirectory();
+      if (!isDir && ent.isSymbolicLink()) {
+        try {
+          isDir = statSync(fullPath).isDirectory();
+        } catch {
+          isDir = false;
+        }
+      }
+      if (!isDir) continue;
+
+      let childIsGitRepo = false;
+      try {
+        childIsGitRepo = existsSync(join(fullPath, '.git'));
+      } catch {}
+
+      entries.push({
+        name: ent.name,
+        path: fullPath,
+        isGitRepo: childIsGitRepo,
+        isHidden,
+      });
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+  } catch (err) {
+    permissionError = String(err?.message || '无权限读取该目录');
+  }
+
+  return {
+    currentPath,
+    parentPath,
+    rootPath,
+    homePath,
+    isGitRepo,
+    fellBackToRoot,
+    requestedPath,
+    entries,
+    permissionError,
+  };
 }

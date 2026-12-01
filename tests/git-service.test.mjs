@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import {
+  browseDirectory,
   cherryPickCommit,
   commitChanges,
   computeGraphLayout,
@@ -270,5 +271,42 @@ describe('git-tree git-service test suite', () => {
     } finally {
       rmSync(lockFile, { force: true });
     }
+  });
+
+  it('browses directories, marks git repos, toggles hidden dirs, and falls back to root when missing', () => {
+    const hiddenDir = join(workspaceDir, '.hidden-folder');
+    mkdirSync(hiddenDir, { recursive: true });
+
+    const normal = browseDirectory(workspaceDir);
+    assert.equal(normal.currentPath, workspaceDir);
+    assert.equal(normal.fellBackToRoot, false);
+    assert.equal(normal.isGitRepo, false);
+    const repoAEntry = normal.entries.find((e) => e.name === 'service-java');
+    const docsEntry = normal.entries.find((e) => e.name === 'docs-plain');
+    assert.equal(repoAEntry?.isGitRepo, true);
+    assert.equal(docsEntry?.isGitRepo, false);
+    assert.equal(normal.entries.some((e) => e.name === '.hidden-folder'), false);
+
+    const withHidden = browseDirectory(workspaceDir, { showHidden: true });
+    assert.equal(withHidden.entries.some((e) => e.name === '.hidden-folder'), true);
+
+    const insideRepo = browseDirectory(repoA, { showHidden: true });
+    assert.equal(insideRepo.isGitRepo, true);
+    assert.equal(insideRepo.entries.some((e) => e.name === '.git'), false);
+
+    const missingPath = join(baseTmp, 'does-not-exist-dir');
+    const missing = browseDirectory(missingPath);
+    assert.equal(missing.currentPath, missing.rootPath);
+    assert.equal(missing.fellBackToRoot, true);
+    assert.equal(missing.requestedPath, missingPath);
+
+    const filePath = join(repoA, 'README.md');
+    const notDir = browseDirectory(filePath);
+    assert.equal(notDir.currentPath, notDir.rootPath);
+    assert.equal(notDir.fellBackToRoot, true);
+
+    const empty = browseDirectory('');
+    assert.equal(empty.currentPath, empty.rootPath);
+    assert.equal(empty.fellBackToRoot, false);
   });
 });

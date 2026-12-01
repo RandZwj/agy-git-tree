@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
 import {
+  browseDirectory,
   cherryPickCommit,
   commitChanges,
   createBranch,
@@ -93,6 +94,13 @@ app.api(
     const extraRoots = Array.isArray(data.extraRoots) ? data.extraRoots : [];
     const repos = await discoverRepos(workspaceRoots, extraRoots);
     return { repos };
+  })
+);
+
+app.api(
+  '/api/browse-dirs',
+  wrapApi(async (data) => {
+    return browseDirectory(data.path, { showHidden: Boolean(data.showHidden) });
   })
 );
 

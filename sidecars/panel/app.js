@@ -24,14 +24,22 @@ const ICONS = {
   worktree: `<svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><path d="M6.5 10v4a2 2 0 0 0 2 2H14"/></svg>`,
   pin: `<svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3"/><path d="M12 19v3"/><path d="M2 12h3"/><path d="M19 12h3"/></svg>`,
   star: `<svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`,
+  close: `<svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>`,
+  folder: `<svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>`,
 };
 
-const EXTRA_ROOTS_KEY = 'git-tree:extra-roots:v1';
+const LEGACY_EXTRA_ROOTS_KEY = 'git-tree:extra-roots:v1';
+const EXTRA_ROOTS_SCOPED_KEY = 'git-tree:extra-roots:v2';
 const SELECTED_REPO_PREFIX = 'git-tree:selected-repo:';
+const LAST_BROWSE_DIR_KEY = 'git-tree:last-browse-dir:v1';
 
 const state = {
   conversationId: 'default',
   workspaceUris: [],
+  hasLiveSidecarUris: false,
+  liveWorkspaceUris: null,
+  lastWorkspaceSig: '',
+  extraRootsScopeKey: '',
   extraRoots: [],
   repos: [],
   activeRepoRoot: null,
@@ -52,6 +60,19 @@ const state = {
   drawerCopyText: '',
   drawerAskPrompt: '',
   drawerCherryPickHash: null,
+  dirPicker: {
+    open: false,
+    currentPath: '/',
+    parentPath: null,
+    rootPath: '/',
+    homePath: '',
+    isGitRepo: false,
+    showHidden: false,
+    filter: '',
+    entries: [],
+    loading: false,
+    requestSeq: 0,
+  },
 };
 
 // Action debounce & in-flight guard
@@ -125,84 +146,267 @@ function escapeHtml(str) {
 
 async function fetchApi(path, body = null) {
   const s = getSidecar();
+  let res;
   if (s && typeof s.fetch === 'function') {
-    const res = await s.fetch(path, {
+    res = await s.fetch(path, {
       method: 'POST',
       body: JSON.stringify(body || {}),
     });
-    return res.json();
+  } else {
+    const token = new URLSearchParams(window.location.search).get('token');
+    const headers = { 'Content-Type': 'application/json' };
+    if (token) headers['X-Sidecar-Token'] = token;
+    res = await fetch(path, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body || {}),
+    });
   }
-  const token = new URLSearchParams(window.location.search).get('token');
-  const headers = { 'Content-Type': 'application/json' };
-  if (token) headers['X-Sidecar-Token'] = token;
-  const res = await fetch(path, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body || {}),
-  });
-  return res.json();
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { ok: false, status: res.status, error: text.trim() || `HTTP ${res.status}` };
+  }
 }
 
-async function resolveAllWorkspaceUris() {
+function normalizePathComparable(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('file://')) {
+    try {
+      s = decodeURIComponent(s.replace(/^file:\/\//i, ''));
+    } catch {
+      s = s.replace(/^file:\/\//i, '');
+    }
+  }
+  while (s.length > 1 && s.endsWith('/')) {
+    s = s.slice(0, -1);
+  }
+  return s;
+}
+
+function isSameOrInsidePath(childPath, parentPath) {
+  const child = normalizePathComparable(childPath);
+  const parent = normalizePathComparable(parentPath);
+  if (!child || !parent) return false;
+  return child === parent || child.startsWith(`${parent}/`);
+}
+
+function getCurrentConversationId() {
   const s = getSidecar();
-  const convId =
+  return (
     s?.conversationId ||
     new URLSearchParams(window.location.search).get('conversationId') ||
-    'default';
-  state.conversationId = convId;
+    'default'
+  );
+}
 
+function getExtraRootsScopeKey(convId, nativeUris = []) {
+  const normalized = Array.from(
+    new Set(
+      (Array.isArray(nativeUris) ? nativeUris : [])
+        .map((u) => normalizePathComparable(u))
+        .filter(Boolean)
+    )
+  ).sort();
+  if (normalized.length > 0) {
+    return `ws:${normalized.join('|')}`;
+  }
+  return `conv:${convId || 'default'}`;
+}
+
+function migrateLegacyExtraRoots() {
+  try {
+    if (localStorage.getItem(LEGACY_EXTRA_ROOTS_KEY) !== null) {
+      localStorage.removeItem(LEGACY_EXTRA_ROOTS_KEY);
+    }
+  } catch {}
+}
+
+function readScopedExtraRootsMap() {
+  try {
+    const raw = localStorage.getItem(EXTRA_ROOTS_SCOPED_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function loadExtraRoots(scopeKey = state.extraRootsScopeKey) {
+  if (!scopeKey) return [];
+  const map = readScopedExtraRootsMap();
+  const list = map[scopeKey];
+  return Array.isArray(list) ? list.filter((x) => typeof x === 'string' && x.trim()) : [];
+}
+
+function saveExtraRoots(list, scopeKey = state.extraRootsScopeKey) {
+  if (!scopeKey) return;
+  try {
+    const map = readScopedExtraRootsMap();
+    const cleaned = Array.from(
+      new Set((Array.isArray(list) ? list : []).map((x) => String(x || '').trim()).filter(Boolean))
+    );
+    if (cleaned.length === 0) {
+      delete map[scopeKey];
+    } else {
+      map[scopeKey] = cleaned;
+    }
+    localStorage.setItem(EXTRA_ROOTS_SCOPED_KEY, JSON.stringify(map));
+  } catch {}
+}
+
+function getLastBrowseDir() {
+  try {
+    return String(localStorage.getItem(LAST_BROWSE_DIR_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function setLastBrowseDir(dirPath) {
+  const cleaned = String(dirPath || '').trim();
+  if (!cleaned) return;
+  try {
+    localStorage.setItem(LAST_BROWSE_DIR_KEY, cleaned);
+  } catch {}
+}
+
+async function fetchLiveSidecarUris(timeoutMs = 1500) {
+  const s = getSidecar();
+  if (!s || typeof s.getWorkspaceUris !== 'function') {
+    return { ok: false, uris: [] };
+  }
+  try {
+    const sidecarUris = await Promise.race([
+      s.getWorkspaceUris(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), timeoutMs)),
+    ]);
+    if (Array.isArray(sidecarUris)) {
+      const cleaned = Array.from(new Set(sidecarUris.filter((u) => typeof u === 'string' && u.trim())));
+      return { ok: true, uris: cleaned };
+    }
+  } catch {}
+  return { ok: false, uris: [] };
+}
+
+async function fetchConversationMetadataUris(convId) {
   const uris = new Set();
-  if (convId && convId !== 'default') {
-    try {
-      const metaRes = await fetchApi('/_sidecar/get-conversation-metadata', {
-        conversationId: convId,
-      });
-      const meta =
-        metaRes?.response?.conversationMetadata?.metadata ||
-        metaRes?.response?.conversation_metadata?.metadata;
-      if (Array.isArray(meta?.workspaces)) {
-        for (const w of meta.workspaces) {
-          if (w?.workspaceFolderAbsoluteUri) uris.add(w.workspaceFolderAbsoluteUri);
-        }
+  if (!convId || convId === 'default') return [];
+  try {
+    const metaRes = await fetchApi('/_sidecar/get-conversation-metadata', {
+      conversationId: convId,
+    });
+    const meta =
+      metaRes?.response?.conversationMetadata?.metadata ||
+      metaRes?.response?.conversation_metadata?.metadata;
+    if (Array.isArray(meta?.workspaces)) {
+      for (const w of meta.workspaces) {
+        if (w?.workspaceFolderAbsoluteUri) uris.add(w.workspaceFolderAbsoluteUri);
       }
-      if (Array.isArray(meta?.workspaceUris)) {
-        for (const u of meta.workspaceUris) {
-          if (u) uris.add(u);
-        }
+    }
+    if (Array.isArray(meta?.workspaceUris)) {
+      for (const u of meta.workspaceUris) {
+        if (u) uris.add(u);
       }
-    } catch {}
-  }
-
-  if (s && typeof s.getWorkspaceUris === 'function') {
-    try {
-      const sidecarUris = await Promise.race([
-        s.getWorkspaceUris(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 350)),
-      ]);
-      if (Array.isArray(sidecarUris)) {
-        for (const u of sidecarUris) {
-          if (u) uris.add(u);
-        }
-      }
-    } catch {}
-  }
+    }
+  } catch {}
   return Array.from(uris);
 }
 
-function loadExtraRoots() {
-  try {
-    const raw = localStorage.getItem(EXTRA_ROOTS_KEY);
-    const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
+async function resolveAllWorkspaceUris() {
+  const prevConvId = state.conversationId;
+  const convId = getCurrentConversationId();
+  if (prevConvId && convId !== prevConvId) {
+    state.hasLiveSidecarUris = false;
+    state.liveWorkspaceUris = null;
   }
+  state.conversationId = convId;
+
+  // Prefer live host workspace URIs; never union stale creation-time conversation metadata on top of live URIs
+  const live = await fetchLiveSidecarUris(1500);
+  if (live.ok) {
+    if (live.uris.length > 0) {
+      state.hasLiveSidecarUris = true;
+      state.liveWorkspaceUris = live.uris;
+      return live.uris;
+    }
+    if (state.hasLiveSidecarUris) {
+      state.liveWorkspaceUris = [];
+      return [];
+    }
+  } else if (Array.isArray(state.liveWorkspaceUris)) {
+    return state.liveWorkspaceUris;
+  }
+
+  return fetchConversationMetadataUris(convId);
 }
 
-function saveExtraRoots(list) {
+function isRepoExtra(repo) {
+  if (!repo) return false;
+  if (typeof repo.isExtra === 'boolean') return repo.isExtra;
+  // Zero-restart fallback when backend doesn't return isExtra yet
+  const inNative = (state.workspaceUris || []).some((u) => isSameOrInsidePath(repo.repoRoot, u));
+  if (inNative) return false;
+  return (state.extraRoots || []).some((er) => isSameOrInsidePath(repo.repoRoot, er));
+}
+
+async function removeExtraRepo(repoRoot, sourceExtraRoot = '', name = '') {
+  const scopeKey = state.extraRootsScopeKey;
+  const prevList = loadExtraRoots(scopeKey);
+  const nextList = prevList.filter((item) => {
+    if (item === repoRoot || (sourceExtraRoot && item === sourceExtraRoot)) return false;
+    if (isSameOrInsidePath(repoRoot, item)) return false;
+    if (sourceExtraRoot && normalizePathComparable(item) === normalizePathComparable(sourceExtraRoot)) return false;
+    return true;
+  });
+  saveExtraRoots(nextList, scopeKey);
+  migrateLegacyExtraRoots();
+  state.extraRoots = loadExtraRoots(scopeKey);
+  if (state.activeRepoRoot === repoRoot) {
+    state.activeRepoRoot = null;
+  }
+  await syncWorkspacesAndRepos({ forcePreserveSelection: true });
+  showToast(`已移除挂载仓库: ${name || repoRoot}`);
+}
+
+async function syncWorkspacesAndRepos({ forcePreserveSelection = true } = {}) {
+  const uris = await resolveAllWorkspaceUris();
+  const scopeKey = getExtraRootsScopeKey(state.conversationId, uris);
+  state.workspaceUris = uris;
+  state.extraRootsScopeKey = scopeKey;
+  state.extraRoots = loadExtraRoots(scopeKey);
+  state.lastWorkspaceSig = `${state.conversationId}::${uris.map(normalizePathComparable).sort().join('|')}::${state.extraRoots.join('|')}`;
+  await discoverAndSelectRepos(forcePreserveSelection);
+}
+
+async function checkWorkspaceChanges() {
+  if (document.hidden) return false;
   try {
-    localStorage.setItem(EXTRA_ROOTS_KEY, JSON.stringify(list));
+    const convId = getCurrentConversationId();
+    const live = await fetchLiveSidecarUris(1000);
+    let uris = null;
+    if (live.ok && (live.uris.length > 0 || state.hasLiveSidecarUris)) {
+      uris = live.uris;
+    }
+    if (uris === null && convId !== state.conversationId) {
+      await syncWorkspacesAndRepos({ forcePreserveSelection: false });
+      return true;
+    }
+    if (uris !== null) {
+      const scopeKey = getExtraRootsScopeKey(convId, uris);
+      const extras = loadExtraRoots(scopeKey);
+      const sig = `${convId}::${uris.map(normalizePathComparable).sort().join('|')}::${extras.join('|')}`;
+      if (sig !== state.lastWorkspaceSig) {
+        state.hasLiveSidecarUris = true;
+        state.liveWorkspaceUris = uris;
+        await syncWorkspacesAndRepos({ forcePreserveSelection: true });
+        return true;
+      }
+    }
   } catch {}
+  return false;
 }
 
 function getRememberedRepo() {
@@ -342,10 +546,11 @@ function renderVisibility(hasRepo) {
 
 function renderRepoList() {
   const repos = state.repos;
-  const isMulti = repos.length >= 2;
-  $('repo-list-section').hidden = !isMulti;
-  $('btn-fetch-all').hidden = !isMulti;
-  if (!isMulti) return;
+  const hasExtra = repos.some(isRepoExtra);
+  const showList = repos.length >= 2 || hasExtra;
+  $('repo-list-section').hidden = !showList;
+  $('btn-fetch-all').hidden = repos.length < 2;
+  if (!showList) return;
 
   $('repo-list-label').textContent = `工作区仓库 (${repos.length})`;
 
@@ -382,10 +587,16 @@ function renderRepoList() {
       const rs = state.repoStates.get(r.repoRoot);
       const isDrifted = Boolean(rs?.driftedFrom && rs.driftedFrom !== r.head);
       const activeCls = r.repoRoot === state.activeRepoRoot ? 'active' : '';
+      const extra = isRepoExtra(r);
+      const extraTag = extra ? `<span class="repo-extra-tag">挂载</span>` : '';
+      const removeBtn = extra
+        ? `<button class="icon-btn-xs repo-tile-remove" data-remove-root="${escapeHtml(r.repoRoot)}" data-remove-src="${escapeHtml(r.sourceExtraRoot || '')}" data-remove-name="${escapeHtml(r.name)}" title="从当前工作区移除挂载仓库">${ICONS.close}</button>`
+        : '';
       return `
         <div class="repo-tile ${activeCls}" data-root="${escapeHtml(r.repoRoot)}" title="${escapeHtml(r.repoRoot)}">
           <div class="repo-tile-left">
             <span class="repo-tile-name">${escapeHtml(r.name)}</span>
+            ${extraTag}
             <span class="repo-tile-branch">${escapeHtml(r.branch)}</span>
           </div>
           <div class="repo-tile-right">
@@ -393,6 +604,7 @@ function renderRepoList() {
             <button class="icon-btn-xs repo-tile-fetch" data-fetch-root="${escapeHtml(r.repoRoot)}" title="拉取此仓库远端 (git fetch)">
               ${ICONS.refresh}
             </button>
+            ${removeBtn}
           </div>
         </div>
       `;
@@ -401,7 +613,7 @@ function renderRepoList() {
 
   container.querySelectorAll('.repo-tile').forEach((tile) => {
     tile.addEventListener('click', async (e) => {
-      if (e.target.closest('.repo-tile-fetch')) return;
+      if (e.target.closest('.repo-tile-fetch') || e.target.closest('.repo-tile-remove')) return;
       const root = tile.dataset.root;
       if (root === state.activeRepoRoot) return;
       state.activeRepoRoot = root;
@@ -426,6 +638,16 @@ function renderRepoList() {
           await discoverAndSelectRepos(true);
         }
       });
+    });
+  });
+
+  container.querySelectorAll('.repo-tile-remove').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const root = btn.dataset.removeRoot;
+      const src = btn.dataset.removeSrc || '';
+      const name = btn.dataset.removeName || '';
+      withActionGuard(`remove:${root}`, btn, () => removeExtraRepo(root, src, name));
     });
   });
 }
@@ -929,13 +1151,16 @@ function renderWorktreesAndBranches() {
     btn.addEventListener('click', () =>
       withActionGuard(`wt:${btn.dataset.path}`, btn, async () => {
         const p = btn.dataset.path;
-        if (!state.extraRoots.includes(p)) {
-          state.extraRoots.push(p);
-          saveExtraRoots(state.extraRoots);
+        const scopeKey = state.extraRootsScopeKey || getExtraRootsScopeKey(state.conversationId, state.workspaceUris);
+        const list = loadExtraRoots(scopeKey);
+        if (!list.some((item) => normalizePathComparable(item) === normalizePathComparable(p))) {
+          list.push(p);
+          saveExtraRoots(list, scopeKey);
         }
+        state.extraRoots = loadExtraRoots(scopeKey);
         state.activeRepoRoot = p;
         setRememberedRepo(p);
-        await discoverAndSelectRepos(true);
+        await syncWorkspacesAndRepos({ forcePreserveSelection: true });
       })
     );
   });
@@ -1150,7 +1375,9 @@ let pollTimer = null;
 function startPolling() {
   clearInterval(pollTimer);
   pollTimer = setInterval(async () => {
-    if (document.hidden || !state.activeRepoRoot) return;
+    if (document.hidden) return;
+    const changed = await checkWorkspaceChanges();
+    if (changed || !state.activeRepoRoot) return;
     const res = await fetchApi('/api/summary', { repoRoot: state.activeRepoRoot });
     if (!res.ok) return;
     const prev = state.repoStates.get(state.activeRepoRoot);
@@ -1165,7 +1392,7 @@ function startPolling() {
       if (state.activeTab === 'graph') await loadGraph({ reset: true });
       if (state.activeTab === 'worktrees') await loadWorktrees();
     }
-  }, 5000);
+  }, 4000);
 }
 
 function initResizer() {
@@ -1196,32 +1423,361 @@ function wireEvents() {
   });
 
   $('btn-refresh').addEventListener('click', () =>
-    withActionGuard('refresh-all', $('btn-refresh'), () => discoverAndSelectRepos(true))
+    withActionGuard('refresh-all', $('btn-refresh'), () => syncWorkspacesAndRepos({ forcePreserveSelection: true }))
   );
 
-  const openPathBar = () => {
-    $('path-input-bar').hidden = false;
-    $('manual-path-input').focus();
-  };
-  $('btn-add-folder').addEventListener('click', openPathBar);
-  $('btn-empty-add').addEventListener('click', openPathBar);
-  $('btn-cancel-path').addEventListener('click', () => {
-    $('path-input-bar').hidden = true;
-  });
-  $('btn-apply-path').addEventListener('click', () =>
-    withActionGuard('apply-path', $('btn-apply-path'), async () => {
-      const p = $('manual-path-input').value.trim();
-      if (!p) return;
-      if (!state.extraRoots.includes(p)) {
-        state.extraRoots.push(p);
-        saveExtraRoots(state.extraRoots);
+  const ensureDirPickerDom = () => {
+    const pathBar = $('path-input-bar');
+    if (pathBar && !$('btn-browse-path')) {
+      const btn = document.createElement('button');
+      btn.id = 'btn-browse-path';
+      btn.className = 'btn';
+      btn.title = '浏览并选择本地目录';
+      btn.textContent = '选择';
+      const applyBtn = $('btn-apply-path');
+      if (applyBtn && applyBtn.parentNode === pathBar) {
+        pathBar.insertBefore(btn, applyBtn);
+      } else {
+        pathBar.appendChild(btn);
       }
-      $('path-input-bar').hidden = true;
-      $('manual-path-input').value = '';
-      state.activeRepoRoot = p;
-      await discoverAndSelectRepos(true);
-    })
-  );
+    }
+    if (!$('dir-picker-modal')) {
+      const host = document.querySelector('.app-layout') || document.body;
+      if (host) {
+        const tpl = document.createElement('template');
+        tpl.innerHTML = `
+          <div id="dir-picker-modal" class="modal-overlay" hidden>
+            <div class="modal-box modal-picker">
+              <div class="modal-header modal-header-row">
+                <span class="modal-title">选择本地仓库目录</span>
+                <button id="btn-picker-close" class="icon-btn-xs" title="关闭">${ICONS.close}</button>
+              </div>
+              <div class="picker-toolbar">
+                <button id="btn-picker-up" class="btn btn-xs" title="返回上级目录">上级</button>
+                <button id="btn-picker-root" class="btn btn-xs" title="回到根目录">/</button>
+                <button id="btn-picker-home" class="btn btn-xs" title="前往用户主目录">~</button>
+                <button id="btn-picker-hidden" class="btn btn-xs" title="显示或隐藏以 . 开头的目录">.*</button>
+                <input type="text" id="picker-filter" class="picker-filter" placeholder="筛选子目录..." autocomplete="off" />
+              </div>
+              <div id="picker-breadcrumbs" class="picker-breadcrumbs"></div>
+              <div id="picker-notice" class="picker-notice" hidden></div>
+              <div id="picker-list" class="picker-list"></div>
+              <div class="modal-footer picker-footer">
+                <div class="picker-footer-left">
+                  <span id="picker-current-badge" class="picker-git-tag" hidden>Git 仓库</span>
+                </div>
+                <div class="picker-footer-right">
+                  <button id="btn-picker-cancel" class="btn btn-sm">取消</button>
+                  <button id="btn-picker-select-current" class="btn btn-sm btn-primary">选择当前目录</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+        host.appendChild(tpl.content.firstElementChild);
+      }
+    }
+  };
+  ensureDirPickerDom();
+
+  const openPathBar = () => {
+    const bar = $('path-input-bar');
+    if (!bar) return;
+    bar.hidden = false;
+    $('manual-path-input')?.focus();
+  };
+  $('btn-add-folder')?.addEventListener('click', openPathBar);
+  $('btn-empty-add')?.addEventListener('click', openPathBar);
+  $('btn-cancel-path')?.addEventListener('click', () => {
+    const bar = $('path-input-bar');
+    if (bar) bar.hidden = true;
+  });
+
+  const addExtraRepoPath = async (rawPath, { triggerBtn = null, fromPicker = false } = {}) => {
+    const p = String(rawPath || '').trim();
+    if (!p) {
+      if (!fromPicker) {
+        showToast('请输入本地路径，或点击「选择」浏览目录');
+        $('manual-path-input')?.focus();
+      }
+      return false;
+    }
+    return withActionGuard('apply-path', triggerBtn, async () => {
+      try {
+        const scopeKey =
+          state.extraRootsScopeKey || getExtraRootsScopeKey(state.conversationId, state.workspaceUris);
+        const currentList = loadExtraRoots(scopeKey);
+        const probe = await fetchApi('/api/repos', {
+          workspaceUris: state.workspaceUris,
+          extraRoots: [...currentList, p],
+        });
+        if (!probe || !probe.ok) {
+          showToast(`添加仓库失败: ${probe?.error || '后端接口响应异常'}`);
+          return false;
+        }
+        const prevSet = new Set(state.repos.map((r) => r.repoRoot));
+        const addedRepos = (probe.repos || []).filter((r) => !prevSet.has(r.repoRoot));
+        const pNorm = normalizePathComparable(p);
+        if (addedRepos.length === 0) {
+          const alreadyExists = (probe.repos || []).some((r) => isSameOrInsidePath(r.repoRoot, pNorm));
+          showToast(alreadyExists ? '该仓库已在当前工作区中' : '未在该路径下发现 Git 仓库，请检查路径');
+          if (alreadyExists && fromPicker) {
+            setLastBrowseDir(p);
+          }
+          return false;
+        }
+        const canonicalToSave = addedRepos.length === 1 ? addedRepos[0].repoRoot : p;
+        const nextList = currentList.filter(
+          (item) => normalizePathComparable(item) !== normalizePathComparable(canonicalToSave)
+        );
+        nextList.push(canonicalToSave);
+        saveExtraRoots(nextList, scopeKey);
+        setLastBrowseDir(fromPicker ? p : canonicalToSave);
+        const pickerModal = $('dir-picker-modal');
+        if (pickerModal) pickerModal.hidden = true;
+        state.dirPicker.open = false;
+        const pathBar = $('path-input-bar');
+        if (pathBar) pathBar.hidden = true;
+        const inputEl = $('manual-path-input');
+        if (inputEl) inputEl.value = '';
+        state.activeRepoRoot = addedRepos[0].repoRoot;
+        setRememberedRepo(addedRepos[0].repoRoot);
+        await syncWorkspacesAndRepos({ forcePreserveSelection: true });
+        showToast(`已挂载 ${addedRepos.length} 个仓库到当前工作区`);
+        return true;
+      } catch (err) {
+        showToast(`添加仓库失败: ${err?.message || err || '未知错误'}`);
+        return false;
+      }
+    });
+  };
+
+  const submitExtraRepoPath = () =>
+    addExtraRepoPath($('manual-path-input')?.value || '', {
+      triggerBtn: $('btn-apply-path'),
+      fromPicker: false,
+    });
+
+  $('btn-apply-path')?.addEventListener('click', submitExtraRepoPath);
+  $('manual-path-input')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitExtraRepoPath();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      const bar = $('path-input-bar');
+      if (bar) bar.hidden = true;
+    }
+  });
+
+  const buildPickerBreadcrumbs = (currentPath, rootPath) => {
+    const root = rootPath || '/';
+    const crumbs = [{ label: root, path: root }];
+    if (!currentPath || currentPath === root) return crumbs;
+    const isWin = root.includes('\\');
+    const sepChar = isWin ? '\\' : '/';
+    const rest = currentPath.startsWith(root) ? currentPath.slice(root.length) : currentPath;
+    const parts = rest.split(/[\\/]+/).filter(Boolean);
+    let acc = root;
+    for (const part of parts) {
+      acc = acc.endsWith(sepChar) ? `${acc}${part}` : `${acc}${sepChar}${part}`;
+      crumbs.push({ label: part, path: acc });
+    }
+    return crumbs;
+  };
+
+  const renderDirPickerList = () => {
+    const dp = state.dirPicker;
+    const listEl = $('picker-list');
+    if (dp.loading) {
+      listEl.innerHTML = `<div class="picker-empty">正在读取目录...</div>`;
+      return;
+    }
+    const q = dp.filter.trim().toLowerCase();
+    const visibleEntries = q
+      ? dp.entries.filter((ent) => ent.name.toLowerCase().includes(q))
+      : dp.entries;
+
+    if (visibleEntries.length === 0) {
+      listEl.innerHTML = `<div class="picker-empty">${q ? '没有匹配的子目录' : '该目录下没有子目录'}</div>`;
+      return;
+    }
+
+    listEl.innerHTML = visibleEntries
+      .map(
+        (ent) => `
+          <div class="picker-item${ent.isGitRepo ? ' is-git' : ''}" data-path="${escapeHtml(ent.path)}" title="${escapeHtml(ent.path)}">
+            <div class="picker-item-left">
+              <span class="picker-item-icon">${ICONS.folder}</span>
+              <span class="picker-item-name">${escapeHtml(ent.name)}</span>
+            </div>
+            <div class="picker-item-right">
+              ${ent.isGitRepo ? '<span class="picker-git-tag">Git</span>' : ''}
+              <button class="btn btn-xs picker-select-btn" data-select-path="${escapeHtml(ent.path)}" title="添加此目录">选择</button>
+            </div>
+          </div>
+        `
+      )
+      .join('');
+
+    listEl.querySelectorAll('.picker-item').forEach((row) => {
+      row.addEventListener('click', () => {
+        const target = row.dataset.path;
+        if (target) loadDirPicker(target);
+      });
+    });
+
+    listEl.querySelectorAll('.picker-select-btn').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const target = btn.dataset.selectPath;
+        if (target) {
+          addExtraRepoPath(target, { triggerBtn: btn, fromPicker: true });
+        }
+      });
+    });
+  };
+
+  const renderDirPickerChrome = (noticeText = '') => {
+    const dp = state.dirPicker;
+    $('btn-picker-up').disabled = !dp.parentPath || dp.loading;
+    $('btn-picker-home').disabled = !dp.homePath || dp.loading;
+    $('btn-picker-hidden').classList.toggle('is-active', dp.showHidden);
+    $('picker-current-badge').hidden = !dp.isGitRepo;
+    $('btn-picker-select-current').textContent = dp.isGitRepo ? '添加此 Git 仓库' : '选择当前目录';
+
+    const noticeEl = $('picker-notice');
+    if (noticeText) {
+      noticeEl.textContent = noticeText;
+      noticeEl.hidden = false;
+    } else {
+      noticeEl.textContent = '';
+      noticeEl.hidden = true;
+    }
+
+    const bcEl = $('picker-breadcrumbs');
+    const crumbs = buildPickerBreadcrumbs(dp.currentPath, dp.rootPath);
+    bcEl.innerHTML = crumbs
+      .map((c, idx) => {
+        const isLast = idx === crumbs.length - 1;
+        const sep = idx > 0 ? '<span class="picker-crumb-sep">/</span>' : '';
+        return `${sep}<button class="picker-crumb${isLast ? ' current' : ''}" data-path="${escapeHtml(c.path)}" title="${escapeHtml(c.path)}">${escapeHtml(c.label)}</button>`;
+      })
+      .join('');
+    bcEl.querySelectorAll('.picker-crumb').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.path;
+        if (target && target !== dp.currentPath) {
+          loadDirPicker(target);
+        }
+      });
+    });
+    bcEl.scrollLeft = bcEl.scrollWidth;
+  };
+
+  const loadDirPicker = async (targetPath = '') => {
+    const dp = state.dirPicker;
+    const seq = ++dp.requestSeq;
+    dp.loading = true;
+    dp.filter = '';
+    $('picker-filter').value = '';
+    renderDirPickerChrome();
+    renderDirPickerList();
+
+    try {
+      const res = await fetchApi('/api/browse-dirs', {
+        path: targetPath,
+        showHidden: dp.showHidden,
+      });
+      if (seq !== dp.requestSeq) return;
+      dp.loading = false;
+      if (!res || !res.ok) {
+        const msg =
+          res?.status === 404
+            ? '目录浏览接口未就绪，请重启 Antigravity 或重载插件（也可直接手动输入路径）'
+            : `读取目录失败: ${res?.error || '接口未就绪，请重启插件后再试'}`;
+        renderDirPickerChrome(msg);
+        dp.entries = [];
+        renderDirPickerList();
+        return;
+      }
+      dp.currentPath = res.currentPath || '/';
+      dp.parentPath = res.parentPath || null;
+      dp.rootPath = res.rootPath || '/';
+      dp.homePath = res.homePath || '';
+      dp.isGitRepo = Boolean(res.isGitRepo);
+      dp.entries = Array.isArray(res.entries) ? res.entries : [];
+
+      let notice = '';
+      if (res.fellBackToRoot) {
+        notice = `上次或指定目录不存在（${res.requestedPath}），已回退到根目录 ${dp.rootPath}`;
+      } else if (res.permissionError) {
+        notice = `无法读取该目录内容: ${res.permissionError}`;
+      }
+      renderDirPickerChrome(notice);
+      renderDirPickerList();
+    } catch {
+      if (seq !== dp.requestSeq) return;
+      dp.loading = false;
+      dp.entries = [];
+      renderDirPickerChrome('目录浏览接口未就绪，请重启 Antigravity 或重载插件（也可直接手动输入路径）');
+      renderDirPickerList();
+    }
+  };
+
+  const closeDirPicker = () => {
+    state.dirPicker.open = false;
+    const modal = $('dir-picker-modal');
+    if (modal) modal.hidden = true;
+  };
+
+  const openDirPicker = () => {
+    ensureDirPickerDom();
+    const modal = $('dir-picker-modal');
+    if (!modal) return;
+    state.dirPicker.open = true;
+    modal.hidden = false;
+    const inputVal = ($('manual-path-input')?.value || '').trim();
+    const initialDir = inputVal || getLastBrowseDir() || '';
+    loadDirPicker(initialDir);
+  };
+
+  $('btn-browse-path')?.addEventListener('click', openDirPicker);
+  $('btn-picker-close')?.addEventListener('click', closeDirPicker);
+  $('btn-picker-cancel')?.addEventListener('click', closeDirPicker);
+  $('dir-picker-modal')?.addEventListener('click', (e) => {
+    if (e.target === $('dir-picker-modal')) closeDirPicker();
+  });
+  $('btn-picker-up')?.addEventListener('click', () => {
+    if (state.dirPicker.parentPath) loadDirPicker(state.dirPicker.parentPath);
+  });
+  $('btn-picker-root')?.addEventListener('click', () => {
+    loadDirPicker(state.dirPicker.rootPath || '/');
+  });
+  $('btn-picker-home')?.addEventListener('click', () => {
+    if (state.dirPicker.homePath) loadDirPicker(state.dirPicker.homePath);
+  });
+  $('btn-picker-hidden')?.addEventListener('click', () => {
+    state.dirPicker.showHidden = !state.dirPicker.showHidden;
+    loadDirPicker(state.dirPicker.currentPath);
+  });
+  $('picker-filter')?.addEventListener('input', (e) => {
+    state.dirPicker.filter = e.target.value;
+    renderDirPickerList();
+  });
+  $('btn-picker-select-current')?.addEventListener('click', () => {
+    addExtraRepoPath(state.dirPicker.currentPath, {
+      triggerBtn: $('btn-picker-select-current'),
+      fromPicker: true,
+    });
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && state.dirPicker.open) {
+      e.preventDefault();
+      closeDirPicker();
+    }
+  });
 
   document.querySelectorAll('.tab-btn').forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -1379,28 +1935,38 @@ function wireEvents() {
     })
   );
 
-  window.addEventListener('focus', () => {
-    if (state.activeRepoRoot) loadActiveRepoAll({ resetGraph: false, updateBaseline: false });
+  window.addEventListener('focus', async () => {
+    const changed = await checkWorkspaceChanges();
+    if (!changed && state.activeRepoRoot) {
+      loadActiveRepoAll({ resetGraph: false, updateBaseline: false });
+    }
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      checkWorkspaceChanges();
+    }
   });
 }
 
 async function init() {
-  state.extraRoots = loadExtraRoots();
-  state.workspaceUris = await resolveAllWorkspaceUris();
+  migrateLegacyExtraRoots();
 
   const s = getSidecar();
   if (s && typeof s.onWorkspaceChange === 'function') {
     s.onWorkspaceChange(async (newUris) => {
       if (Array.isArray(newUris)) {
-        state.workspaceUris = newUris;
-        await discoverAndSelectRepos(false);
+        state.hasLiveSidecarUris = true;
+        state.liveWorkspaceUris = Array.from(
+          new Set(newUris.filter((u) => typeof u === 'string' && u.trim()))
+        );
       }
+      await syncWorkspacesAndRepos({ forcePreserveSelection: false });
     });
   }
 
   wireEvents();
   initResizer();
-  await discoverAndSelectRepos(false);
+  await syncWorkspacesAndRepos({ forcePreserveSelection: false });
   startPolling();
 }
 
