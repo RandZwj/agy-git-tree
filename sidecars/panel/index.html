@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Git Tree</title>
-  <link rel="stylesheet" href="/styles.css?v=1.2.4">
+  <link rel="stylesheet" href="/styles.css?v=1.2.7">
   <script src="/preload.js"></script>
 </head>
 <body>
@@ -276,15 +276,18 @@
 
     <!-- New Branch Modal -->
     <div id="branch-modal" class="modal-overlay" hidden>
-      <div class="modal-box">
+      <div class="modal-box modal-branch">
         <div class="modal-header">
           <span class="modal-title">新建并切换分支</span>
         </div>
         <div class="modal-body">
           <label class="field-label">新分支名称</label>
           <input type="text" id="new-branch-name" class="modal-input" placeholder="例如：feat/order-query" autocomplete="off" />
-          <label class="field-label" style="margin-top:8px;">基于起点（留空则基于当前 HEAD）</label>
-          <input type="text" id="new-branch-start" class="modal-input" placeholder="例如：main 或 origin/main" autocomplete="off" />
+          <label class="field-label" style="margin-top:8px;">基于起点（留空则基于当前 HEAD，输入关键字模糊搜索）</label>
+          <div class="branch-start-combo">
+            <input type="text" id="new-branch-start" class="modal-input" placeholder="例如：main 或 origin/main" autocomplete="off" />
+            <div id="branch-start-suggestions" class="branch-start-suggestions" role="listbox" hidden></div>
+          </div>
         </div>
         <div class="modal-footer">
           <button id="btn-branch-cancel" class="btn btn-sm">取消</button>
@@ -330,6 +333,6 @@
     <div id="toast" class="toast" hidden></div>
   </div>
 
-  <script src="/app.js?v=1.2.4"></script>
+  <script src="/app.js?v=1.2.7"></script>
 </body>
 </html>

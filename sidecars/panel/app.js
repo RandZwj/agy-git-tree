@@ -73,11 +73,26 @@ const state = {
     loading: false,
     requestSeq: 0,
   },
+  branchCreate: {
+    suggestions: [],
+    activeIndex: -1,
+    open: false,
+  },
 };
 
 // Action debounce & in-flight guard
 const actionInFlight = new Set();
 const actionLastFinished = new Map();
+
+// IME composition guard (prevents Chinese/Japanese IME confirm Enter/Esc from triggering actions)
+let imeComposing = false;
+let lastCompositionEndAt = 0;
+
+function isImeKeyEvent(e) {
+  if (e.isComposing || e.keyCode === 229 || imeComposing) return true;
+  if (e.key === 'Enter' && performance.now() - lastCompositionEndAt < 120) return true;
+  return false;
+}
 
 function createLoadingSpinnerSvg(small = false) {
   const tpl = document.createElement('template');
@@ -779,6 +794,232 @@ function renderBranchFilterOptions() {
 }
 
 // ---------------------------------------------------------------------------
+// Branch Create Modal & Start-Point Fuzzy Search
+// ---------------------------------------------------------------------------
+function fuzzyMatchBranch(query, text) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return null;
+  const raw = String(text || '');
+  const t = raw.toLowerCase();
+  if (!t) return null;
+
+  if (t === q) {
+    return {
+      score: 1000,
+      indices: Array.from({ length: raw.length }, (_, i) => i),
+    };
+  }
+
+  const subIdx = t.indexOf(q);
+  if (subIdx !== -1) {
+    const indices = Array.from({ length: q.length }, (_, i) => subIdx + i);
+    const isPrefix = subIdx === 0;
+    const isBoundary = isPrefix || /[\/\-_.\s]/.test(t[subIdx - 1]);
+    const score = (isPrefix ? 800 : 600) + (isBoundary ? 50 : 0) - subIdx * 2 - (t.length - q.length) * 0.25;
+    return { score, indices };
+  }
+
+  // 有序字符模糊匹配（支持缩写/跨分隔符匹配，如 om -> origin/main）
+  const indices = [];
+  let qi = 0;
+  let score = 200;
+  let prevMatch = -2;
+  for (let ti = 0; ti < t.length && qi < q.length; ti++) {
+    if (t[ti] === q[qi]) {
+      indices.push(ti);
+      if (ti === prevMatch + 1) {
+        score += 18;
+      } else if (ti === 0 || /[\/\-_.\s]/.test(t[ti - 1])) {
+        score += 14;
+      } else {
+        score += 2;
+      }
+      prevMatch = ti;
+      qi += 1;
+    }
+  }
+  if (qi !== q.length) return null;
+
+  const span = indices[indices.length - 1] - indices[0] + 1;
+  score -= (span - q.length) * 1.2;
+  score -= (t.length - q.length) * 0.2;
+  return { score, indices };
+}
+
+function highlightMatchedText(text, indices) {
+  const raw = String(text || '');
+  if (!indices || indices.length === 0) return escapeHtml(raw);
+  const idxSet = new Set(indices);
+  let out = '';
+  let i = 0;
+  while (i < raw.length) {
+    const matched = idxSet.has(i);
+    let j = i + 1;
+    while (j < raw.length && idxSet.has(j) === matched) j += 1;
+    const chunk = escapeHtml(raw.slice(i, j));
+    out += matched ? `<span class="branch-suggest-hl">${chunk}</span>` : chunk;
+    i = j;
+  }
+  return out;
+}
+
+function searchBranchStartCandidates(query, maxItems = 30) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+
+  const all = [
+    ...(state.branches?.local || []).map((b, order) => ({ ...b, kind: 'local', order })),
+    ...(state.branches?.remote || []).map((b, order) => ({ ...b, kind: 'remote', order })),
+  ];
+
+  const matched = [];
+  for (const item of all) {
+    const res = fuzzyMatchBranch(q, item.name);
+    if (!res) continue;
+    matched.push({
+      ...item,
+      score: res.score,
+      indices: res.indices,
+    });
+  }
+
+  // 后端 getBranches 已按 --sort=-committerdate（更新时间倒序）分别返回 local 与 remote，
+  // 匹配后严格保持「本地分支（更新时间倒序）→ 远程分支（更新时间倒序）」顺序
+  matched.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'local' ? -1 : 1;
+    return a.order - b.order;
+  });
+
+  return matched.slice(0, maxItems);
+}
+
+function ensureBranchModalDom() {
+  const modal = $('branch-modal');
+  const box = modal?.querySelector('.modal-box');
+  if (box && !box.classList.contains('modal-branch')) {
+    box.classList.add('modal-branch');
+  }
+  const startInput = $('new-branch-start');
+  if (startInput && !$('branch-start-suggestions')) {
+    const combo = document.createElement('div');
+    combo.className = 'branch-start-combo';
+    startInput.parentNode?.insertBefore(combo, startInput);
+    combo.appendChild(startInput);
+    const list = document.createElement('div');
+    list.id = 'branch-start-suggestions';
+    list.className = 'branch-start-suggestions';
+    list.setAttribute('role', 'listbox');
+    list.hidden = true;
+    combo.appendChild(list);
+  }
+}
+
+function hideBranchStartSuggestions() {
+  state.branchCreate.suggestions = [];
+  state.branchCreate.activeIndex = -1;
+  state.branchCreate.open = false;
+  const listEl = $('branch-start-suggestions');
+  if (listEl) {
+    listEl.hidden = true;
+    listEl.innerHTML = '';
+  }
+}
+
+function selectBranchStartSuggestion(name) {
+  const input = $('new-branch-start');
+  if (input) input.value = name;
+  hideBranchStartSuggestions();
+}
+
+function updateBranchStartActiveItem() {
+  const listEl = $('branch-start-suggestions');
+  if (!listEl) return;
+  const items = listEl.querySelectorAll('.branch-suggest-item');
+  items.forEach((el, idx) => {
+    const active = idx === state.branchCreate.activeIndex;
+    el.classList.toggle('is-active', active);
+    el.setAttribute('aria-selected', active ? 'true' : 'false');
+    if (active) el.scrollIntoView({ block: 'nearest' });
+  });
+}
+
+function renderBranchStartSuggestions(query) {
+  ensureBranchModalDom();
+  const listEl = $('branch-start-suggestions');
+  if (!listEl) return;
+
+  const q = String(query || '').trim();
+  if (!q) {
+    hideBranchStartSuggestions();
+    return;
+  }
+
+  const matches = searchBranchStartCandidates(q);
+  state.branchCreate.suggestions = matches;
+  state.branchCreate.open = true;
+
+  if (matches.length === 0) {
+    state.branchCreate.activeIndex = -1;
+    listEl.innerHTML = `<div class="branch-suggest-empty">无匹配分支，将直接按输入的 Ref / Commit 创建</div>`;
+    listEl.hidden = false;
+    return;
+  }
+
+  state.branchCreate.activeIndex = 0;
+  listEl.innerHTML = matches
+    .map((m, idx) => {
+      const meta = [m.hash, m.relDate, m.subject].filter(Boolean).join(' · ');
+      const tagLabel = m.kind === 'local' ? (m.current ? '当前' : '本地') : '远程';
+      const tagClass = m.kind === 'local' ? 'is-local' : 'is-remote';
+      return `
+        <div class="branch-suggest-item${idx === 0 ? ' is-active' : ''}" role="option" aria-selected="${idx === 0 ? 'true' : 'false'}" data-idx="${idx}" data-branch="${escapeHtml(m.name)}" title="${escapeHtml(m.name)}">
+          <div class="branch-suggest-main">
+            <div class="branch-suggest-name">${highlightMatchedText(m.name, m.indices)}</div>
+            ${meta ? `<div class="branch-suggest-meta">${escapeHtml(meta)}</div>` : ''}
+          </div>
+          <span class="branch-suggest-tag ${tagClass}">${tagLabel}</span>
+        </div>
+      `;
+    })
+    .join('');
+
+  listEl.querySelectorAll('.branch-suggest-item').forEach((item) => {
+    item.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      const br = item.dataset.branch || '';
+      if (br) selectBranchStartSuggestion(br);
+    });
+    item.addEventListener('mouseenter', () => {
+      const idx = Number(item.dataset.idx);
+      if (Number.isInteger(idx) && idx !== state.branchCreate.activeIndex) {
+        state.branchCreate.activeIndex = idx;
+        updateBranchStartActiveItem();
+      }
+    });
+  });
+
+  listEl.hidden = false;
+}
+
+function closeBranchCreateModal() {
+  hideBranchStartSuggestions();
+  const modal = $('branch-modal');
+  if (modal) modal.hidden = true;
+}
+
+function openBranchCreateModal(presetStartPoint = '') {
+  ensureBranchModalDom();
+  const nameInput = $('new-branch-name');
+  const startInput = $('new-branch-start');
+  const modal = $('branch-modal');
+  if (nameInput) nameInput.value = '';
+  if (startInput) startInput.value = presetStartPoint || '';
+  hideBranchStartSuggestions();
+  if (modal) modal.hidden = false;
+  nameInput?.focus();
+}
+
+// ---------------------------------------------------------------------------
 // Tab 1: Commit Graph
 // ---------------------------------------------------------------------------
 async function loadGraph({ reset = false } = {}) {
@@ -1062,9 +1303,10 @@ function renderWorktreesAndBranches() {
           ${
             !b.current
               ? `<button class="btn btn-xs act-switch-br" data-branch="${escapeHtml(b.name)}">切换</button>
+                 <button class="btn btn-xs act-create-from-br" data-branch="${escapeHtml(b.name)}" title="基于 ${escapeHtml(b.name)} 新建并切换分支">新建</button>
                  <button class="btn btn-xs act-merge-br" data-branch="${escapeHtml(b.name)}">合并</button>
                  <button class="btn btn-xs btn-danger-outline act-del-br" data-branch="${escapeHtml(b.name)}" title="安全删除 (git branch -d)">删</button>`
-              : ''
+              : `<button class="btn btn-xs act-create-from-br" data-branch="${escapeHtml(b.name)}" title="基于当前分支 ${escapeHtml(b.name)} 新建并切换分支">新建</button>`
           }
         </div>
       </div>`
@@ -1085,6 +1327,7 @@ function renderWorktreesAndBranches() {
           </div>
           <div class="br-actions">
             <button class="btn btn-xs act-switch-br" data-branch="${escapeHtml(b.name)}" title="检出并跟踪远程分支">检出</button>
+            <button class="btn btn-xs act-create-from-br" data-branch="${escapeHtml(b.name)}" title="基于 ${escapeHtml(b.name)} 新建并切换分支">新建</button>
             <button class="btn btn-xs act-merge-br" data-branch="${escapeHtml(b.name)}">合并</button>
           </div>
         </div>`
@@ -1116,6 +1359,12 @@ function renderWorktreesAndBranches() {
           runWriteAction('/api/switch-branch', { branch: btn.dataset.branch }, `已切换到 ${btn.dataset.branch}`)
         )
       );
+    });
+
+    scopeEl.querySelectorAll('.act-create-from-br').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        openBranchCreateModal(btn.dataset.branch || '');
+      });
     });
 
     scopeEl.querySelectorAll('.act-merge-br').forEach((btn) => {
@@ -1560,6 +1809,7 @@ function wireEvents() {
 
   $('btn-apply-path')?.addEventListener('click', submitExtraRepoPath);
   $('manual-path-input')?.addEventListener('keydown', (e) => {
+    if (isImeKeyEvent(e)) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       submitExtraRepoPath();
@@ -1772,7 +2022,24 @@ function wireEvents() {
     });
   });
 
+  document.addEventListener(
+    'compositionstart',
+    () => {
+      imeComposing = true;
+    },
+    true
+  );
+  document.addEventListener(
+    'compositionend',
+    () => {
+      imeComposing = false;
+      lastCompositionEndAt = performance.now();
+    },
+    true
+  );
+
   document.addEventListener('keydown', (e) => {
+    if (isImeKeyEvent(e)) return;
     if (e.key === 'Escape' && state.dirPicker.open) {
       e.preventDefault();
       closeDirPicker();
@@ -1846,24 +2113,78 @@ function wireEvents() {
   );
 
   // Branch create modal
-  $('btn-new-branch').addEventListener('click', () => {
-    $('new-branch-name').value = '';
-    $('new-branch-start').value = '';
-    $('branch-modal').hidden = false;
-    $('new-branch-name').focus();
-  });
-  $('btn-branch-cancel').addEventListener('click', () => {
-    $('branch-modal').hidden = true;
-  });
-  $('btn-branch-create').addEventListener('click', () =>
+  ensureBranchModalDom();
+  const submitCreateBranch = () =>
     withActionGuard('create-branch', $('btn-branch-create'), async () => {
-      const name = $('new-branch-name').value.trim();
-      const startPoint = $('new-branch-start').value.trim();
-      if (!name) return;
-      $('branch-modal').hidden = true;
+      const name = $('new-branch-name')?.value.trim() || '';
+      const startPoint = $('new-branch-start')?.value.trim() || '';
+      if (!name) {
+        showToast('请输入新分支名称');
+        $('new-branch-name')?.focus();
+        return;
+      }
+      closeBranchCreateModal();
       await runWriteAction('/api/create-branch', { name, startPoint }, `已创建并切换到 ${name}`);
-    })
-  );
+    });
+
+  $('btn-new-branch')?.addEventListener('click', () => openBranchCreateModal(''));
+  $('btn-branch-cancel')?.addEventListener('click', closeBranchCreateModal);
+  $('branch-modal')?.addEventListener('click', (e) => {
+    if (e.target === $('branch-modal')) closeBranchCreateModal();
+  });
+  $('btn-branch-create')?.addEventListener('click', submitCreateBranch);
+
+  $('new-branch-name')?.addEventListener('keydown', (e) => {
+    if (isImeKeyEvent(e)) return;
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      submitCreateBranch();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeBranchCreateModal();
+    }
+  });
+
+  $('new-branch-start')?.addEventListener('input', (e) => {
+    renderBranchStartSuggestions(e.target.value);
+  });
+  $('new-branch-start')?.addEventListener('keydown', (e) => {
+    if (isImeKeyEvent(e)) return;
+    const bc = state.branchCreate;
+    if (e.key === 'ArrowDown' && bc.open && bc.suggestions.length > 0) {
+      e.preventDefault();
+      bc.activeIndex = (bc.activeIndex + 1) % bc.suggestions.length;
+      updateBranchStartActiveItem();
+      return;
+    }
+    if (e.key === 'ArrowUp' && bc.open && bc.suggestions.length > 0) {
+      e.preventDefault();
+      bc.activeIndex = bc.activeIndex <= 0 ? bc.suggestions.length - 1 : bc.activeIndex - 1;
+      updateBranchStartActiveItem();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      submitCreateBranch();
+      return;
+    }
+    if (e.key === 'Enter' && bc.open && bc.activeIndex >= 0 && bc.suggestions[bc.activeIndex]) {
+      e.preventDefault();
+      selectBranchStartSuggestion(bc.suggestions[bc.activeIndex].name);
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (bc.open) {
+        hideBranchStartSuggestions();
+      } else {
+        closeBranchCreateModal();
+      }
+    }
+  });
+  $('new-branch-start')?.addEventListener('blur', () => {
+    hideBranchStartSuggestions();
+  });
 
   // Changes actions
   $('btn-stage-all').addEventListener('click', () =>

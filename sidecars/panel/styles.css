@@ -841,6 +841,99 @@ body {
   font-size: 12px;
 }
 
+.modal-branch {
+  overflow: visible;
+}
+.modal-branch .modal-header {
+  border-radius: 8px 8px 0 0;
+}
+.modal-branch .modal-footer {
+  border-radius: 0 0 8px 8px;
+}
+.branch-start-combo {
+  position: relative;
+}
+.branch-start-suggestions {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 30;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.35);
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 4px;
+}
+.branch-suggest-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 7px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 11.5px;
+}
+.branch-suggest-item:hover,
+.branch-suggest-item.is-active {
+  background: var(--bg-selected);
+}
+.branch-suggest-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.branch-suggest-name {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.branch-suggest-hl {
+  color: var(--accent);
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.branch-suggest-meta {
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.branch-suggest-tag {
+  flex-shrink: 0;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  color: var(--text-muted);
+  background: var(--bg-secondary);
+}
+.branch-suggest-tag.is-local {
+  color: var(--green);
+  border-color: rgba(52, 211, 153, 0.35);
+  background: rgba(52, 211, 153, 0.08);
+}
+.branch-suggest-tag.is-remote {
+  color: var(--accent);
+  border-color: rgba(96, 165, 250, 0.35);
+  background: rgba(96, 165, 250, 0.08);
+}
+.branch-suggest-empty {
+  padding: 8px 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
 .modal-header-row {
   display: flex;
   align-items: center;
