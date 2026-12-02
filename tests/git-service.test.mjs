@@ -189,6 +189,74 @@ describe('git-tree git-service test suite', () => {
     assert.ok(branches.local.some((b) => b.name === 'feat/order'));
   });
 
+  it('filters out synthetic MR/PR remote refs while keeping real remote branches', async () => {
+    const mrRepo = join(baseTmp, 'mr-filter-repo');
+    mkdirSync(mrRepo, { recursive: true });
+    git(mrRepo, ['init', '--initial-branch=main']);
+    git(mrRepo, ['remote', 'add', 'origin', bareRemote]);
+    git(mrRepo, ['fetch', 'origin']);
+    git(mrRepo, ['reset', '--hard', 'origin/main']);
+
+    // Configure non-branch fetch refspecs (GitLab MRs -> mrs/* & origin/custom-mr/*)
+    git(mrRepo, ['config', '--add', 'remote.origin.fetch', '+refs/merge-requests/*:refs/remotes/mrs/*']);
+    git(mrRepo, [
+      'config',
+      '--add',
+      'remote.origin.fetch',
+      '+refs/merge-requests/*/head:refs/remotes/origin/custom-mr/*',
+    ]);
+
+    const mainHash = git(mrRepo, ['rev-parse', 'HEAD']);
+    // Create an MR-only commit reachable only from refs/remotes/mrs/9999/merge
+    const mrTree = git(mrRepo, ['rev-parse', 'HEAD^{tree}']);
+    const mrOnlyHash = git(mrRepo, [
+      'commit-tree',
+      mrTree,
+      '-p',
+      mainHash,
+      '-m',
+      'synthetic MR preview merge commit',
+    ]);
+
+    // Real remote branches (including one whose name starts with mrs/ non-numeric)
+    git(mrRepo, ['update-ref', 'refs/remotes/origin/release/v1.3.7', mainHash]);
+    git(mrRepo, ['update-ref', 'refs/remotes/origin/mrs/fix-bug', mainHash]);
+    git(mrRepo, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main']);
+
+    // Synthetic MR / PR refs across common GitLab / GitHub / custom-refspec layouts
+    git(mrRepo, ['update-ref', 'refs/remotes/mrs/3219/head', mainHash]);
+    git(mrRepo, ['update-ref', 'refs/remotes/mrs/3219/merge', mainHash]);
+    git(mrRepo, ['update-ref', 'refs/remotes/mrs/9999/merge', mrOnlyHash]);
+    git(mrRepo, ['update-ref', 'refs/remotes/origin/merge-requests/3219/head', mainHash]);
+    git(mrRepo, ['update-ref', 'refs/remotes/origin/mrs/3219/merge', mainHash]);
+    git(mrRepo, ['update-ref', 'refs/remotes/origin/pull/42/head', mainHash]);
+    git(mrRepo, ['update-ref', 'refs/remotes/origin/pr/42/merge', mainHash]);
+    git(mrRepo, ['update-ref', 'refs/remotes/origin/custom-mr/88', mainHash]);
+    git(mrRepo, ['update-ref', 'refs/merge-requests/3219/head', mainHash]);
+
+    const branches = await getBranches(mrRepo);
+    const remoteNames = branches.remote.map((b) => b.name);
+    assert.ok(remoteNames.includes('origin/main'));
+    assert.ok(remoteNames.includes('origin/release/v1.3.7'));
+    assert.ok(remoteNames.includes('origin/mrs/fix-bug'));
+    assert.equal(remoteNames.includes('origin/HEAD'), false);
+    assert.equal(remoteNames.some((n) => n.startsWith('mrs/')), false);
+    assert.equal(remoteNames.some((n) => n.includes('3219')), false);
+    assert.equal(remoteNames.some((n) => n.includes('pull/42')), false);
+    assert.equal(remoteNames.some((n) => n.includes('pr/42')), false);
+    assert.equal(remoteNames.some((n) => n.includes('custom-mr/')), false);
+
+    // Commit graph should exclude MR-only commits and MR/PR ref pills
+    const graph = await getCommitGraph(mrRepo, { ref: 'ALL', limit: 50 });
+    assert.equal(graph.commits.some((c) => c.hash === mrOnlyHash), false);
+    const mainCommit = graph.commits.find((c) => c.hash === mainHash);
+    assert.ok(mainCommit);
+    const decoLabels = mainCommit.refs.map((r) => r.label);
+    assert.ok(decoLabels.includes('origin/main'));
+    assert.ok(decoLabels.includes('origin/release/v1.3.7'));
+    assert.equal(decoLabels.some((l) => l.includes('3219') || l.includes('42') || l.includes('custom-mr')), false);
+  });
+
   it('executes Tier 1-3 write operations end-to-end safely', async () => {
     // Stage, unstage, stage again, commit & push from repoA
     writeFileSync(join(repoA, '中文 目录 文件.txt'), 'hello\nworld\nline3\n', 'utf8');

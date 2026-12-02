@@ -512,6 +512,99 @@ export async function discoverRepos(workspaceRoots = [], extraRoots = []) {
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
 }
 
+const SYNTHETIC_REMOTE_REF_PATTERNS = [
+  /^(?:merge-requests|pull-requests|pull)\/\d+(?:\/(?:head|merge|from|train|base))?$/i,
+  /^(?:mrs|prs)\/\d+(?:\/(?:head|merge|from|train|base))?$/i,
+  /^(?:mr|pr)\/\d+\/(?:head|merge|from|train|base)$/i,
+  /^changes\/\d+\/\d+\/\d+$/i,
+  /^keep-around\/[0-9a-f]{40}$/i,
+];
+
+function compileRefspecPattern(dstPattern) {
+  const escaped = dstPattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.+');
+  return new RegExp(`^${escaped}$`);
+}
+
+function isSyntheticRemoteRef(fullRef, configuredRemotes = []) {
+  if (!fullRef || !fullRef.startsWith('refs/remotes/')) return false;
+  const shortName = fullRef.slice('refs/remotes/'.length);
+  if (!shortName || shortName === 'HEAD' || shortName.endsWith('/HEAD')) return true;
+
+  if (SYNTHETIC_REMOTE_REF_PATTERNS.some((re) => re.test(shortName))) return true;
+
+  let subPath = '';
+  for (const remote of configuredRemotes) {
+    const prefix = `${remote}/`;
+    if (shortName.startsWith(prefix)) {
+      subPath = shortName.slice(prefix.length);
+      break;
+    }
+  }
+  if (!subPath) {
+    const slashIdx = shortName.indexOf('/');
+    if (slashIdx > 0) subPath = shortName.slice(slashIdx + 1);
+  }
+  return Boolean(subPath && SYNTHETIC_REMOTE_REF_PATTERNS.some((re) => re.test(subPath)));
+}
+
+/**
+ * Resolve configured remotes and non-branch fetch refspecs (e.g. GitLab MR / GitHub PR refs)
+ * so remote branch lists and commit graph decorations only show real branches.
+ */
+async function getRemoteRefFilter(root) {
+  const [remotesRes, fetchRes] = await Promise.all([
+    runGit(root, ['remote']).catch(() => ({ stdout: '' })),
+    runGit(root, ['config', '--get-regexp', '^remote\\..*\\.fetch$']).catch(() => ({ stdout: '' })),
+  ]);
+
+  const configuredRemotes = remotesRes.stdout
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+
+  const branchFetchDsts = new Set();
+  const nonBranchFetchDsts = [];
+
+  for (const rawLine of fetchRes.stdout.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const spaceIdx = line.search(/\s+/);
+    if (spaceIdx === -1) continue;
+    const refspec = line.slice(spaceIdx).trim();
+    if (!refspec || refspec.startsWith('^')) continue;
+    const colonIdx = refspec.indexOf(':');
+    if (colonIdx === -1) continue;
+    const src = refspec.slice(0, colonIdx).replace(/^\+/, '').trim();
+    const dst = refspec.slice(colonIdx + 1).trim();
+    if (!src || !dst.startsWith('refs/remotes/')) continue;
+
+    if (src.startsWith('refs/heads/') || src === 'refs/heads') {
+      branchFetchDsts.add(dst);
+    } else if (src !== '*' && src !== 'refs/*') {
+      nonBranchFetchDsts.push(dst);
+    }
+  }
+
+  const excludedDsts = [...new Set(nonBranchFetchDsts.filter((dst) => !branchFetchDsts.has(dst)))];
+  const excludedPatterns = excludedDsts.map(compileRefspecPattern);
+
+  const isRealRemoteRef = (fullRef) => {
+    if (!fullRef || !fullRef.startsWith('refs/remotes/')) return false;
+    if (
+      configuredRemotes.length > 0 &&
+      !configuredRemotes.some((r) => fullRef.startsWith(`refs/remotes/${r}/`))
+    ) {
+      return false;
+    }
+    if (excludedPatterns.some((re) => re.test(fullRef))) return false;
+    if (isSyntheticRemoteRef(fullRef, configuredRemotes)) return false;
+    return true;
+  };
+
+  return { configuredRemotes, excludedDsts, isRealRemoteRef };
+}
+
 /**
  * List local and remote branches.
  */
@@ -519,11 +612,23 @@ export async function getBranches(repoRoot) {
   const ctx = await resolveRepoContext(repoRoot);
   if (!ctx.isGitRepo) throw new Error('非 Git 仓库');
   const root = ctx.repoRoot;
-  const fmt = '%(HEAD)\x1f%(refname:short)\x1f%(objectname:short)\x1f%(upstream:short)\x1f%(upstream:track,nobracket)\x1f%(committerdate:relative)\x1f%(subject)';
+  const fmt =
+    '%(HEAD)\x1f%(refname)\x1f%(refname:short)\x1f%(symref)\x1f%(objectname:short)\x1f%(upstream:short)\x1f%(upstream:track,nobracket)\x1f%(committerdate:relative)\x1f%(subject)';
 
-  const [localRes, remoteRes] = await Promise.all([
+  const [localRes, remoteFilter] = await Promise.all([
     runGit(root, ['for-each-ref', `--format=${fmt}`, '--sort=-committerdate', 'refs/heads']),
-    runGit(root, ['for-each-ref', `--format=${fmt}`, '--sort=-committerdate', 'refs/remotes']),
+    getRemoteRefFilter(root),
+  ]);
+
+  const remotePrefixes =
+    remoteFilter.configuredRemotes.length > 0
+      ? remoteFilter.configuredRemotes.map((r) => `refs/remotes/${r}`)
+      : ['refs/remotes'];
+  const remoteRes = await runGit(root, [
+    'for-each-ref',
+    `--format=${fmt}`,
+    '--sort=-committerdate',
+    ...remotePrefixes,
   ]);
 
   const parseLines = (stdout, isRemote) =>
@@ -531,9 +636,16 @@ export async function getBranches(repoRoot) {
       .split('\n')
       .filter(Boolean)
       .map((line) => {
-        const [headMark, name, hash, upstream, track, relDate, ...subjParts] = line.split('\x1f');
+        const [headMark, fullRef, shortName, symref, hash, upstream, track, relDate, ...subjParts] =
+          line.split('\x1f');
+        const name =
+          isRemote && fullRef?.startsWith('refs/remotes/')
+            ? fullRef.slice('refs/remotes/'.length)
+            : shortName;
         return {
           current: headMark === '*',
+          fullRef: fullRef || '',
+          symref: symref || '',
           name,
           hash,
           upstream: upstream || '',
@@ -543,7 +655,12 @@ export async function getBranches(repoRoot) {
           isRemote,
         };
       })
-      .filter((b) => !b.name.endsWith('/HEAD'));
+      .filter((b) => {
+        if (b.symref || b.name.endsWith('/HEAD')) return false;
+        if (isRemote && !remoteFilter.isRealRemoteRef(b.fullRef)) return false;
+        return true;
+      })
+      .map(({ fullRef, symref, ...rest }) => rest);
 
   const local = parseLines(localRes.stdout, false);
   const remote = parseLines(remoteRes.stdout, true);
@@ -665,7 +782,7 @@ export function computeGraphLayout(commits) {
   return { commits: enriched, maxLanes };
 }
 
-function parseDecorations(rawDeco) {
+function parseDecorations(rawDeco, isRealRemoteRef = null) {
   if (!rawDeco) return [];
   const items = [];
   for (const part of rawDeco.split(',')) {
@@ -680,12 +797,15 @@ function parseDecorations(rawDeco) {
       const label = s.slice('tag: '.length).replace(/^refs\/tags\//, '');
       items.push({ type: 'tag', label, isCurrent: false });
     } else if (s.startsWith('refs/remotes/')) {
-      const label = s.slice('refs/remotes/'.length);
-      if (!label.endsWith('/HEAD')) {
+      const allowed = isRealRemoteRef ? isRealRemoteRef(s) : !isSyntheticRemoteRef(s);
+      if (allowed) {
+        const label = s.slice('refs/remotes/'.length);
         items.push({ type: 'remote', label, isCurrent: false });
       }
     } else if (s.startsWith('refs/heads/')) {
       items.push({ type: 'local', label: s.slice('refs/heads/'.length), isCurrent: false });
+    } else if (s.startsWith('refs/')) {
+      continue;
     } else {
       items.push({ type: 'local', label: s, isCurrent: false });
     }
@@ -703,12 +823,39 @@ export async function getCommitGraph(
   const ctx = await resolveRepoContext(repoRoot);
   if (!ctx.isGitRepo) throw new Error('非 Git 仓库');
   const root = ctx.repoRoot;
+  const remoteFilter = await getRemoteRefFilter(root);
 
   const safeLimit = Math.min(Math.max(Number(limit) || 80, 1), 300);
   const safeSkip = Math.max(Number(skip) || 0, 0);
 
   const args = ['log', '--topo-order', '--parents', '--decorate=full'];
   if (ref === 'ALL' || !ref) {
+    const excludes = [
+      'refs/stash',
+      'refs/notes/*',
+      'refs/merge-requests/*',
+      'refs/pull/*',
+      'refs/pull-requests/*',
+      'refs/keep-around/*',
+      'refs/remotes/*/merge-requests/[0-9]*',
+      'refs/remotes/*/pull/[0-9]*',
+      'refs/remotes/*/pull-requests/[0-9]*',
+      'refs/remotes/*/mrs/[0-9]*',
+      'refs/remotes/*/prs/[0-9]*',
+      'refs/remotes/*/mr/[0-9]*/head',
+      'refs/remotes/*/mr/[0-9]*/merge',
+      'refs/remotes/*/pr/[0-9]*/head',
+      'refs/remotes/*/pr/[0-9]*/merge',
+      ...remoteFilter.excludedDsts,
+    ];
+    for (const syntheticNs of ['mrs', 'prs', 'merge-requests', 'pull', 'pull-requests']) {
+      if (!remoteFilter.configuredRemotes.includes(syntheticNs)) {
+        excludes.push(`refs/remotes/${syntheticNs}/*`);
+      }
+    }
+    for (const pat of new Set(excludes)) {
+      args.push(`--exclude=${pat}`);
+    }
     args.push('--all');
   } else if (ref === 'CURRENT') {
     args.push('HEAD');
@@ -746,7 +893,7 @@ export async function getCommitGraph(
         author,
         relDate,
         isoDate,
-        refs: parseDecorations(decoRaw),
+        refs: parseDecorations(decoRaw, remoteFilter.isRealRemoteRef),
         subject: subj.join('\x1f'),
       };
     });
