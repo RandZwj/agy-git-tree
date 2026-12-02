@@ -187,6 +187,22 @@ body {
   background: var(--bg-elevated);
   color: var(--text-muted);
 }
+.badge-merged {
+  background: rgba(52, 211, 153, 0.14);
+  color: var(--green);
+}
+.badge-unmerged {
+  background: rgba(251, 191, 36, 0.14);
+  color: var(--amber);
+}
+.badge-gone {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--text-muted);
+}
+.badge-warn {
+  background: rgba(251, 191, 36, 0.16);
+  color: var(--amber);
+}
 
 /* Flat Multi-Repo Tiled List */
 .repo-list-section {
@@ -648,8 +664,15 @@ body {
   justify-content: space-between;
   gap: 6px;
   margin-bottom: 6px;
+  flex-wrap: wrap;
 }
 .section-header-row .section-title { margin-bottom: 0; }
+.section-header-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
 .section-search {
   max-width: 140px;
   padding: 2px 6px;
@@ -683,6 +706,14 @@ body {
   display: flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.br-name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
 }
 .wt-path, .br-meta {
   font-size: 10.5px;
@@ -692,6 +723,180 @@ body {
   white-space: nowrap;
 }
 .br-actions { display: flex; gap: 4px; flex-shrink: 0; }
+
+/* Batch Branch Delete UI */
+.branch-batch-bar {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
+}
+.batch-bar-left, .batch-bar-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.batch-selected-hint {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-right: 2px;
+}
+.br-item.is-batch-row {
+  justify-content: flex-start;
+  gap: 8px;
+  user-select: none;
+  border: 1px solid transparent;
+}
+.br-item.is-selectable {
+  cursor: pointer;
+}
+.br-item.is-selected {
+  background: var(--bg-selected);
+  border-color: rgba(96, 165, 250, 0.35);
+}
+.br-item.is-selected:hover {
+  background: var(--bg-selected);
+}
+.br-item.is-protected {
+  opacity: 0.56;
+  cursor: not-allowed;
+}
+.br-item.is-protected:hover {
+  background: transparent;
+}
+.br-checkbox {
+  pointer-events: none;
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+}
+
+.batch-result-banner {
+  margin-bottom: 6px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  background: rgba(251, 191, 36, 0.08);
+  font-size: 11px;
+}
+.batch-result-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.batch-result-title {
+  font-weight: 600;
+  color: var(--amber);
+}
+.batch-result-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 120px;
+  overflow-y: auto;
+}
+.batch-result-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+}
+.batch-result-br {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.batch-result-reason {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.batch-result-actions {
+  margin-top: 7px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* Batch Confirm Modal Details */
+.confirm-lead {
+  margin-bottom: 8px;
+}
+.confirm-warn-box {
+  padding: 7px 9px;
+  margin-bottom: 8px;
+  border-radius: 5px;
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  background: rgba(248, 113, 113, 0.1);
+  color: var(--red);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.confirm-branch-list {
+  max-height: 170px;
+  overflow-y: auto;
+  border: 1px solid var(--border-color);
+  border-radius: 5px;
+  background: var(--bg-secondary);
+  padding: 4px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.confirm-branch-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 3px;
+  font-size: 11px;
+}
+.confirm-branch-name {
+  font-family: var(--font-mono);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.confirm-branch-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.confirm-force-opt {
+  margin-top: 9px;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--amber);
+  cursor: pointer;
+  user-select: none;
+  line-height: 1.4;
+}
+.confirm-force-opt input {
+  margin-top: 2px;
+  accent-color: var(--red);
+  flex-shrink: 0;
+}
 
 /* Resizer & Detail Drawer */
 .detail-resizer {

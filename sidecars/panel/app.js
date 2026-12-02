@@ -26,6 +26,7 @@ const ICONS = {
   star: `<svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`,
   close: `<svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>`,
   folder: `<svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>`,
+  checklist: `<svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/></svg>`,
 };
 
 const LEGACY_EXTRA_ROOTS_KEY = 'git-tree:extra-roots:v1';
@@ -77,6 +78,15 @@ const state = {
     suggestions: [],
     activeIndex: -1,
     open: false,
+  },
+  branchUi: {
+    repoRoot: null,
+    batchMode: false,
+    selected: new Set(),
+    lastClicked: null,
+    localFilter: '',
+    remoteFilter: '',
+    lastBatchResult: null,
   },
 };
 
@@ -467,22 +477,126 @@ async function askAgent(prompt) {
 
 function confirmModal({ title, html, confirmLabel = '确认执行', danger = true }) {
   return new Promise((resolve) => {
+    const modal = $('confirm-modal');
     $('confirm-title').textContent = title;
     $('confirm-body').innerHTML = html;
     const okBtn = $('btn-confirm-ok');
+    const cancelBtn = $('btn-confirm-cancel');
     okBtn.textContent = confirmLabel;
     okBtn.classList.toggle('btn-danger', danger);
     okBtn.classList.toggle('btn-primary', !danger);
-    $('confirm-modal').hidden = false;
+    modal.hidden = false;
+
+    const onKeyDown = (e) => {
+      if (isImeKeyEvent(e)) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        cleanup(false);
+      }
+    };
+    const onOverlayClick = (e) => {
+      if (e.target === modal) cleanup(false);
+    };
 
     const cleanup = (val) => {
-      $('confirm-modal').hidden = true;
+      modal.hidden = true;
       okBtn.onclick = null;
-      $('btn-confirm-cancel').onclick = null;
+      cancelBtn.onclick = null;
+      modal.removeEventListener('click', onOverlayClick);
+      document.removeEventListener('keydown', onKeyDown);
       resolve(val);
     };
     okBtn.onclick = () => cleanup(true);
-    $('btn-confirm-cancel').onclick = () => cleanup(false);
+    cancelBtn.onclick = () => cleanup(false);
+    modal.addEventListener('click', onOverlayClick);
+    document.addEventListener('keydown', onKeyDown);
+  });
+}
+
+function confirmBatchDeleteModal({ branchObjs, forceOnly = false }) {
+  return new Promise((resolve) => {
+    const modal = $('confirm-modal');
+    const count = branchObjs.length;
+    const hasMergedMeta = branchObjs.some((b) => typeof b.merged === 'boolean');
+    const unmergedCount = hasMergedMeta ? branchObjs.filter((b) => b.merged === false).length : 0;
+
+    const listHtml = branchObjs
+      .map((b) => {
+        const tags = [];
+        if (isBranchUpstreamGone(b)) tags.push('<span class="badge badge-gone">远端已删</span>');
+        if (b.merged === true) tags.push('<span class="badge badge-merged">已合并</span>');
+        else if (b.merged === false) tags.push('<span class="badge badge-unmerged">未合并</span>');
+        return `<div class="confirm-branch-item">
+          <span class="confirm-branch-name" title="${escapeHtml(b.name)}">${escapeHtml(b.name)}</span>
+          <span class="confirm-branch-tags">${tags.join('')}</span>
+        </div>`;
+      })
+      .join('');
+
+    const title = forceOnly
+      ? `确认强制删除 ${count} 个未合并分支`
+      : `确认删除 ${count} 个本地分支`;
+
+    const leadHtml = forceOnly
+      ? `<div class="confirm-warn-box">以下分支包含未合并提交。使用 <code>git branch -D</code> 强制删除后，相关未合并提交将不再被分支引用。</div>`
+      : `<div class="confirm-lead">默认使用安全删除 (<code>git branch -d</code>)，未合并分支会被安全保留。</div>`;
+
+    const forceOptHtml =
+      !forceOnly && unmergedCount > 0
+        ? `<label class="confirm-force-opt">
+            <input type="checkbox" id="confirm-force-check" />
+            <span>同时强制删除其中 ${unmergedCount} 个未合并分支 (<code>git branch -D</code>，未合并提交可能丢失)</span>
+          </label>`
+        : '';
+
+    $('confirm-title').textContent = title;
+    $('confirm-body').innerHTML = `${leadHtml}<div class="confirm-branch-list">${listHtml}</div>${forceOptHtml}`;
+
+    const okBtn = $('btn-confirm-ok');
+    const cancelBtn = $('btn-confirm-cancel');
+    const forceCheck = $('confirm-force-check');
+
+    const syncOkLabel = () => {
+      const isForce = forceOnly || Boolean(forceCheck?.checked);
+      okBtn.textContent = isForce ? `强制删除 (${count})` : `安全删除 (${count})`;
+      okBtn.classList.add('btn-danger');
+      okBtn.classList.remove('btn-primary');
+    };
+    syncOkLabel();
+    if (forceCheck) {
+      forceCheck.addEventListener('change', syncOkLabel);
+    }
+
+    modal.hidden = false;
+
+    const onKeyDown = (e) => {
+      if (isImeKeyEvent(e)) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        cleanup({ confirmed: false, force: false });
+      }
+    };
+    const onOverlayClick = (e) => {
+      if (e.target === modal) cleanup({ confirmed: false, force: false });
+    };
+
+    const cleanup = (result) => {
+      modal.hidden = true;
+      okBtn.onclick = null;
+      cancelBtn.onclick = null;
+      modal.removeEventListener('click', onOverlayClick);
+      document.removeEventListener('keydown', onKeyDown);
+      resolve(result);
+    };
+
+    okBtn.onclick = () =>
+      cleanup({
+        confirmed: true,
+        force: forceOnly || Boolean(forceCheck?.checked),
+      });
+    cancelBtn.onclick = () => cleanup({ confirmed: false, force: false });
+    modal.addEventListener('click', onOverlayClick);
+    document.addEventListener('keydown', onKeyDown);
   });
 }
 
@@ -1264,8 +1378,211 @@ async function loadWorktrees() {
   renderWorktreesAndBranches();
 }
 
+function resetBranchUi(repoRoot = state.activeRepoRoot) {
+  state.branchUi = {
+    repoRoot,
+    batchMode: false,
+    selected: new Set(),
+    lastClicked: null,
+    localFilter: '',
+    remoteFilter: '',
+    lastBatchResult: null,
+  };
+}
+
+function isBranchDeletable(b) {
+  return Boolean(b && !b.current && !b.inOtherWorktree);
+}
+
+function isBranchUpstreamGone(b) {
+  return Boolean(b && (b.upstreamGone || /\bgone\b/i.test(b.track || '')));
+}
+
+function classifyClientDeleteError(msg) {
+  if (/not fully merged/i.test(msg)) return 'unmerged';
+  if (/used by worktree|checked out at/i.test(msg)) return 'worktree';
+  if (/not found/i.test(msg)) return 'not_found';
+  return 'other';
+}
+
+function isEndpointNotFound(res) {
+  return Boolean(res && (res.status === 404 || /^not found$/i.test(String(res.error || '').trim())));
+}
+
+function formatBranchDeleteReason(item) {
+  if (item.reason === 'unmerged') return '包含未合并提交 (-d 已阻止)';
+  if (item.reason === 'worktree') return '已在其他 Worktree 检出';
+  if (item.reason === 'current') return '当前所在分支';
+  if (item.reason === 'not_found') return '分支不存在';
+  return item.error || '删除失败';
+}
+
+function applyBranchMutationResult(res) {
+  if (res.summary) {
+    state.summary = res.summary;
+    updateRepoDrift(res.summary, { updateBaseline: true });
+    const idx = state.repos.findIndex((r) => r.repoRoot === state.activeRepoRoot);
+    if (idx !== -1) state.repos[idx] = { ...state.repos[idx], ...res.summary };
+  }
+  if (res.branches) {
+    state.branches = res.branches;
+  }
+  renderHeader();
+  renderBranchFilterOptions();
+  renderWorktreesAndBranches();
+  loadGraph({ reset: true });
+  loadChanges();
+}
+
+async function executeBatchDelete(branchNames, { force = false } = {}) {
+  if (!state.activeRepoRoot || !branchNames || branchNames.length === 0) return null;
+  let res = await fetchApi('/api/delete-branches', {
+    repoRoot: state.activeRepoRoot,
+    branches: branchNames,
+    force,
+  });
+
+  let usedFallback = false;
+  if (!res.ok && isEndpointNotFound(res)) {
+    // Running sidecar backend predates /api/delete-branches; gracefully fall back for safe delete (-d)
+    if (force) {
+      showToast('批量强制删除接口未就绪，请先关闭再开启 git-tree 插件（或重启 Antigravity）以刷新后端进程');
+      return res;
+    }
+    usedFallback = true;
+    const deleted = [];
+    const failed = [];
+    for (const br of branchNames) {
+      const single = await fetchApi('/api/delete-branch', {
+        repoRoot: state.activeRepoRoot,
+        branch: br,
+      });
+      if (single?.ok) {
+        deleted.push(br);
+      } else {
+        const errMsg = String(single?.error || '删除失败');
+        failed.push({
+          branch: br,
+          reason: classifyClientDeleteError(errMsg),
+          error: errMsg,
+        });
+      }
+    }
+    res = { ok: true, force: false, deleted, failed };
+  } else if (!res.ok) {
+    showToast(`批量删除失败: ${res.error || '未知错误'}`);
+    return res;
+  }
+
+  const deleted = Array.isArray(res.deleted) ? res.deleted : [];
+  const failed = Array.isArray(res.failed) ? res.failed : [];
+  const ui = state.branchUi;
+
+  for (const name of deleted) {
+    ui.selected.delete(name);
+  }
+
+  if (failed.length > 0) {
+    ui.selected = new Set(
+      failed
+        .filter((f) => f.reason === 'unmerged' || f.reason === 'other')
+        .map((f) => f.branch)
+    );
+    ui.lastBatchResult = { deleted, failed, force: Boolean(res.force) };
+  } else {
+    ui.selected.clear();
+    ui.lastBatchResult = null;
+  }
+  ui.lastClicked = null;
+
+  if (failed.length === 0) {
+    showToast(`已${force ? '强制' : ''}删除 ${deleted.length} 个本地分支`);
+  } else if (deleted.length > 0) {
+    showToast(`已删除 ${deleted.length} 个分支，${failed.length} 个未能删除`);
+  } else {
+    showToast(`未能删除所选的 ${failed.length} 个分支`);
+  }
+
+  if (usedFallback) {
+    await loadActiveRepoAll({ resetGraph: true, updateBaseline: true });
+  } else {
+    applyBranchMutationResult(res);
+  }
+  return res;
+}
+
+async function handleSingleDeleteBranch(br) {
+  const ok = await confirmModal({
+    title: '确认安全删除本地分支',
+    html: `确定使用 <code>git branch -d</code> 删除分支 <b>${escapeHtml(br)}</b> 吗？（若包含未合并提交会被安全阻止）`,
+    confirmLabel: '删除分支',
+  });
+  if (!ok) return;
+
+  const res = await fetchApi('/api/delete-branch', {
+    repoRoot: state.activeRepoRoot,
+    branch: br,
+    force: false,
+  });
+  if (res.ok) {
+    showToast(`已删除分支 ${br}`);
+    await loadActiveRepoAll({ resetGraph: true, updateBaseline: true });
+    return;
+  }
+
+  const errMsg = String(res.error || '');
+  if (/not fully merged/i.test(errMsg)) {
+    const forceOk = await confirmModal({
+      title: '分支包含未合并提交',
+      html: `分支 <b>${escapeHtml(br)}</b> 包含未合并提交，安全删除 (<code>git branch -d</code>) 已被阻止。<br><br>确定改用 <code>git branch -D</code> 强制删除吗？`,
+      confirmLabel: '强制删除 (-D)',
+      danger: true,
+    });
+    if (forceOk) {
+      await runWriteAction('/api/delete-branch', { branch: br, force: true }, `已强制删除分支 ${br}`);
+    }
+    return;
+  }
+
+  showToast(`操作失败: ${errMsg || '未知错误'}`);
+}
+
 function renderWorktreesAndBranches() {
   const el = $('worktrees-container');
+  const viewport = $('main-viewport');
+  const prevScrollTop = viewport ? viewport.scrollTop : 0;
+
+  // Preserve search input focus/caret across background refreshes
+  const activeId = document.activeElement?.id || '';
+  const activeSelStart =
+    activeId === 'local-branch-filter' || activeId === 'remote-branch-filter'
+      ? document.activeElement.selectionStart
+      : null;
+  const activeSelEnd =
+    activeId === 'local-branch-filter' || activeId === 'remote-branch-filter'
+      ? document.activeElement.selectionEnd
+      : null;
+
+  if (state.branchUi.repoRoot !== state.activeRepoRoot) {
+    resetBranchUi(state.activeRepoRoot);
+  }
+  const ui = state.branchUi;
+
+  const localBranches = state.branches?.local || [];
+  const remoteBranches = state.branches?.remote || [];
+  const localMap = new Map(localBranches.map((b) => [b.name, b]));
+  const deletableLocal = localBranches.filter(isBranchDeletable);
+  const deletableNameSet = new Set(deletableLocal.map((b) => b.name));
+
+  // Prune selections that no longer exist or are no longer deletable
+  for (const name of Array.from(ui.selected)) {
+    if (!deletableNameSet.has(name)) ui.selected.delete(name);
+  }
+  if (ui.batchMode && deletableLocal.length === 0) {
+    ui.batchMode = false;
+    ui.selected.clear();
+  }
+
   const wtHtml = (state.worktrees || [])
     .map(
       (w) => `
@@ -1287,41 +1604,159 @@ function renderWorktreesAndBranches() {
     )
     .join('');
 
-  const brHtml = (state.branches?.local || [])
-    .map(
-      (b) => `
-      <div class="br-item">
-        <div class="br-info">
-          <div class="br-name">
-            ${b.current ? ICONS.star : ''}
-            <span>${escapeHtml(b.name)}</span>
-            ${b.track ? `<span class="badge badge-neutral">${escapeHtml(b.track)}</span>` : ''}
-          </div>
-          <div class="br-meta">${escapeHtml(b.hash)} · ${escapeHtml(b.relDate)} · ${escapeHtml(b.subject)}</div>
-        </div>
-        <div class="br-actions">
-          ${
-            !b.current
-              ? `<button class="btn btn-xs act-switch-br" data-branch="${escapeHtml(b.name)}">切换</button>
-                 <button class="btn btn-xs act-create-from-br" data-branch="${escapeHtml(b.name)}" title="基于 ${escapeHtml(b.name)} 新建并切换分支">新建</button>
-                 <button class="btn btn-xs act-merge-br" data-branch="${escapeHtml(b.name)}">合并</button>
-                 <button class="btn btn-xs btn-danger-outline act-del-br" data-branch="${escapeHtml(b.name)}" title="安全删除 (git branch -d)">删</button>`
-              : `<button class="btn btn-xs act-create-from-br" data-branch="${escapeHtml(b.name)}" title="基于当前分支 ${escapeHtml(b.name)} 新建并切换分支">新建</button>`
-          }
-        </div>
-      </div>`
-    )
-    .join('');
+  const getFilteredLocal = () => {
+    const q = ui.localFilter.trim().toLowerCase();
+    return q ? localBranches.filter((b) => b.name.toLowerCase().includes(q)) : localBranches;
+  };
 
-  const remoteBranches = state.branches?.remote || [];
-  const renderRemoteRows = (items) =>
-    items
+  const getFilteredRemote = () => {
+    const q = ui.remoteFilter.trim().toLowerCase();
+    return q ? remoteBranches.filter((b) => b.name.toLowerCase().includes(q)) : remoteBranches;
+  };
+
+  const renderLocalRows = (items) => {
+    if (!items.length) {
+      return `<div class="empty-desc">${ui.localFilter.trim() ? '无匹配本地分支' : '暂无本地分支'}</div>`;
+    }
+    return items
+      .map((b) => {
+        const deletable = isBranchDeletable(b);
+        const checked = deletable && ui.selected.has(b.name);
+        if (ui.batchMode) {
+          const tags = [];
+          if (b.current) tags.push('<span class="ref-badge ref-head">当前</span>');
+          if (b.inOtherWorktree) {
+            tags.push(
+              `<span class="badge badge-warn" title="已在 Worktree 检出: ${escapeHtml(b.worktreePath || '')}">Worktree 占用</span>`
+            );
+          }
+          if (isBranchUpstreamGone(b)) tags.push('<span class="badge badge-gone">远端已删</span>');
+          if (deletable && typeof b.merged === 'boolean') {
+            tags.push(
+              b.merged
+                ? '<span class="badge badge-merged">已合并</span>'
+                : '<span class="badge badge-unmerged">未合并</span>'
+            );
+          }
+          return `
+          <div class="br-item is-batch-row${deletable ? ' is-selectable' : ' is-protected'}${checked ? ' is-selected' : ''}" data-branch="${escapeHtml(b.name)}" data-deletable="${deletable ? '1' : '0'}" role="checkbox" aria-checked="${checked ? 'true' : 'false'}" aria-disabled="${deletable ? 'false' : 'true'}">
+            <input type="checkbox" class="br-checkbox" tabindex="-1" ${checked ? 'checked' : ''} ${deletable ? '' : 'disabled'} />
+            <div class="br-info">
+              <div class="br-name">
+                ${b.current ? ICONS.star : ''}
+                <span class="br-name-text" title="${escapeHtml(b.name)}">${escapeHtml(b.name)}</span>
+                ${tags.join('')}
+              </div>
+              <div class="br-meta">${escapeHtml(b.hash)} · ${escapeHtml(b.relDate)} · ${escapeHtml(b.subject)}</div>
+            </div>
+          </div>`;
+        }
+
+        return `
+        <div class="br-item">
+          <div class="br-info">
+            <div class="br-name">
+              ${b.current ? ICONS.star : ''}
+              <span class="br-name-text" title="${escapeHtml(b.name)}">${escapeHtml(b.name)}</span>
+              ${b.track ? `<span class="badge badge-neutral">${escapeHtml(b.track)}</span>` : ''}
+              ${b.inOtherWorktree ? `<span class="badge badge-warn" title="已在 Worktree 检出: ${escapeHtml(b.worktreePath || '')}">Worktree</span>` : ''}
+            </div>
+            <div class="br-meta">${escapeHtml(b.hash)} · ${escapeHtml(b.relDate)} · ${escapeHtml(b.subject)}</div>
+          </div>
+          <div class="br-actions">
+            ${
+              !b.current
+                ? `<button class="btn btn-xs act-switch-br" data-branch="${escapeHtml(b.name)}">切换</button>
+                   <button class="btn btn-xs act-create-from-br" data-branch="${escapeHtml(b.name)}" title="基于 ${escapeHtml(b.name)} 新建并切换分支">新建</button>
+                   <button class="btn btn-xs act-merge-br" data-branch="${escapeHtml(b.name)}">合并</button>
+                   <button class="btn btn-xs btn-danger-outline act-del-br" data-branch="${escapeHtml(b.name)}" ${b.inOtherWorktree ? 'disabled title="该分支已在其他 Worktree 中检出，无法删除"' : 'title="安全删除 (git branch -d)"'}>删</button>`
+                : `<button class="btn btn-xs act-create-from-br" data-branch="${escapeHtml(b.name)}" title="基于当前分支 ${escapeHtml(b.name)} 新建并切换分支">新建</button>`
+            }
+          </div>
+        </div>`;
+      })
+      .join('');
+  };
+
+  const renderBatchBarHtml = (visibleItems) => {
+    if (!ui.batchMode) return '';
+    const visibleDeletable = visibleItems.filter(isBranchDeletable);
+    const visibleMerged = visibleDeletable.filter((b) => b.merged === true);
+    const visibleGone = visibleDeletable.filter((b) => isBranchUpstreamGone(b));
+    const allVisibleSelected =
+      visibleDeletable.length > 0 && visibleDeletable.every((b) => ui.selected.has(b.name));
+    const selectedCount = ui.selected.size;
+
+    return `
+      <div class="batch-bar-left">
+        <button id="btn-batch-select-all" class="btn btn-xs" ${visibleDeletable.length === 0 ? 'disabled' : ''}>${
+          allVisibleSelected ? '取消全选' : `全选 (${visibleDeletable.length})`
+        }</button>
+        ${
+          visibleMerged.length > 0
+            ? `<button id="btn-batch-select-merged" class="btn btn-xs" title="选中当前列表中已合并到 HEAD 的分支">已合并 (${visibleMerged.length})</button>`
+            : ''
+        }
+        ${
+          visibleGone.length > 0
+            ? `<button id="btn-batch-select-gone" class="btn btn-xs" title="选中上游远程分支已删除的本地分支">远端已删 (${visibleGone.length})</button>`
+            : ''
+        }
+        ${selectedCount > 0 ? `<button id="btn-batch-clear" class="btn btn-xs">清空</button>` : ''}
+      </div>
+      <div class="batch-bar-right">
+        <span class="batch-selected-hint">${selectedCount > 0 ? `已选 ${selectedCount} 个` : '支持 Shift 连选'}</span>
+        <button id="btn-batch-delete-run" class="btn btn-xs btn-danger" ${selectedCount === 0 ? 'disabled' : ''}>删除选中${selectedCount > 0 ? ` (${selectedCount})` : ''}</button>
+      </div>
+    `;
+  };
+
+  const renderBatchResultBannerHtml = () => {
+    const r = ui.lastBatchResult;
+    if (!r || !r.failed || r.failed.length === 0) return '';
+    const unmergedFailed = r.failed.filter((f) => f.reason === 'unmerged');
+    const summaryText =
+      r.deleted.length > 0
+        ? `已删除 ${r.deleted.length} 个分支，${r.failed.length} 个未能删除：`
+        : `所选 ${r.failed.length} 个分支未能删除：`;
+    const itemsHtml = r.failed
+      .map(
+        (f) => `<div class="batch-result-item">
+          <span class="batch-result-br">${escapeHtml(f.branch)}</span>
+          <span class="batch-result-reason">${escapeHtml(formatBranchDeleteReason(f))}</span>
+        </div>`
+      )
+      .join('');
+
+    return `
+      <div class="batch-result-banner" id="batch-result-banner">
+        <div class="batch-result-header">
+          <span class="batch-result-title">${escapeHtml(summaryText)}</span>
+          <button id="btn-dismiss-batch-result" class="icon-btn-xs" title="关闭提示">${ICONS.close}</button>
+        </div>
+        <div class="batch-result-list">${itemsHtml}</div>
+        ${
+          unmergedFailed.length > 0
+            ? `<div class="batch-result-actions">
+                <button id="btn-retry-force-delete" class="btn btn-xs btn-danger">强制删除 ${unmergedFailed.length} 个未合并分支 (-D)</button>
+              </div>`
+            : ''
+        }
+      </div>
+    `;
+  };
+
+  const renderRemoteRows = (items) => {
+    if (!items.length) {
+      return `<div class="empty-desc">${ui.remoteFilter.trim() ? '无匹配远程分支' : '暂无远程分支'}</div>`;
+    }
+    return items
       .map(
         (b) => `
         <div class="br-item">
           <div class="br-info">
             <div class="br-name">
-              <span>${escapeHtml(b.name)}</span>
+              <span class="br-name-text" title="${escapeHtml(b.name)}">${escapeHtml(b.name)}</span>
             </div>
             <div class="br-meta">${escapeHtml(b.hash)} · ${escapeHtml(b.relDate)} · ${escapeHtml(b.subject)}</div>
           </div>
@@ -1333,6 +1768,11 @@ function renderWorktreesAndBranches() {
         </div>`
       )
       .join('');
+  };
+
+  const initialFilteredLocal = getFilteredLocal();
+  const initialFilteredRemote = getFilteredRemote();
+  const showLocalSearch = localBranches.length > 5 || ui.batchMode || Boolean(ui.localFilter);
 
   el.innerHTML = `
     <div class="section-card">
@@ -1340,15 +1780,37 @@ function renderWorktreesAndBranches() {
       ${wtHtml || '<div class="empty-desc">无额外 Worktree</div>'}
     </div>
     <div class="section-card">
-      <div class="section-title">本地分支 (${state.branches?.local?.length || 0})</div>
-      ${brHtml || '<div class="empty-desc">暂无本地分支</div>'}
+      <div class="section-header-row">
+        <div class="section-title">本地分支 (${localBranches.length})</div>
+        <div class="section-header-controls">
+          ${
+            showLocalSearch
+              ? `<input type="text" id="local-branch-filter" class="section-search" placeholder="筛选本地分支..." value="${escapeHtml(ui.localFilter)}" autocomplete="off" />`
+              : ''
+          }
+          ${
+            deletableLocal.length > 0
+              ? `<button id="btn-toggle-batch-delete" class="btn btn-xs${ui.batchMode ? ' btn-primary' : ''}" title="${ui.batchMode ? '退出批量删除模式 (Esc)' : '多选并批量删除本地分支'}">${
+                  ui.batchMode ? '完成' : `${ICONS.checklist}<span>批量删除</span>`
+                }</button>`
+              : ''
+          }
+        </div>
+      </div>
+      ${renderBatchResultBannerHtml()}
+      <div id="branch-batch-bar" class="branch-batch-bar"${ui.batchMode ? '' : ' hidden'}>${renderBatchBarHtml(initialFilteredLocal)}</div>
+      <div id="local-branches-list">${renderLocalRows(initialFilteredLocal)}</div>
     </div>
     <div class="section-card">
       <div class="section-header-row">
         <div class="section-title">远程分支 (${remoteBranches.length})</div>
-        ${remoteBranches.length > 6 ? `<input type="text" id="remote-branch-filter" class="section-search" placeholder="筛选远程分支..." autocomplete="off" />` : ''}
+        ${
+          remoteBranches.length > 6 || ui.remoteFilter
+            ? `<input type="text" id="remote-branch-filter" class="section-search" placeholder="筛选远程分支..." value="${escapeHtml(ui.remoteFilter)}" autocomplete="off" />`
+            : ''
+        }
       </div>
-      <div id="remote-branches-list">${renderRemoteRows(remoteBranches) || '<div class="empty-desc">暂无远程分支</div>'}</div>
+      <div id="remote-branches-list">${renderRemoteRows(initialFilteredRemote)}</div>
     </div>
   `;
 
@@ -1383,15 +1845,163 @@ function renderWorktreesAndBranches() {
         })
       );
     });
+
+    scopeEl.querySelectorAll('.act-del-br').forEach((btn) => {
+      btn.addEventListener('click', () =>
+        withActionGuard(`delbr:${btn.dataset.branch}`, btn, () => handleSingleDeleteBranch(btn.dataset.branch))
+      );
+    });
   };
+
+  const bindBatchBarEvents = (visibleItems) => {
+    const visibleDeletable = visibleItems.filter(isBranchDeletable);
+
+    $('btn-batch-select-all')?.addEventListener('click', () => {
+      const allSelected =
+        visibleDeletable.length > 0 && visibleDeletable.every((b) => ui.selected.has(b.name));
+      if (allSelected) {
+        visibleDeletable.forEach((b) => ui.selected.delete(b.name));
+      } else {
+        visibleDeletable.forEach((b) => ui.selected.add(b.name));
+      }
+      ui.lastClicked = null;
+      updateLocalBranchesView();
+    });
+
+    $('btn-batch-select-merged')?.addEventListener('click', () => {
+      const merged = visibleDeletable.filter((b) => b.merged === true);
+      const allMergedSelected = merged.length > 0 && merged.every((b) => ui.selected.has(b.name));
+      if (allMergedSelected) {
+        merged.forEach((b) => ui.selected.delete(b.name));
+      } else {
+        merged.forEach((b) => ui.selected.add(b.name));
+      }
+      ui.lastClicked = null;
+      updateLocalBranchesView();
+    });
+
+    $('btn-batch-select-gone')?.addEventListener('click', () => {
+      const gone = visibleDeletable.filter((b) => isBranchUpstreamGone(b));
+      const allGoneSelected = gone.length > 0 && gone.every((b) => ui.selected.has(b.name));
+      if (allGoneSelected) {
+        gone.forEach((b) => ui.selected.delete(b.name));
+      } else {
+        gone.forEach((b) => ui.selected.add(b.name));
+      }
+      ui.lastClicked = null;
+      updateLocalBranchesView();
+    });
+
+    $('btn-batch-clear')?.addEventListener('click', () => {
+      ui.selected.clear();
+      ui.lastClicked = null;
+      updateLocalBranchesView();
+    });
+
+    $('btn-batch-delete-run')?.addEventListener('click', () => {
+      const btn = $('btn-batch-delete-run');
+      withActionGuard('batch-del-branches', btn, async () => {
+        const selectedNames = localBranches
+          .filter((b) => isBranchDeletable(b) && ui.selected.has(b.name))
+          .map((b) => b.name);
+        if (selectedNames.length === 0) return;
+        const branchObjs = selectedNames.map((n) => localMap.get(n)).filter(Boolean);
+        const { confirmed, force } = await confirmBatchDeleteModal({ branchObjs, forceOnly: false });
+        if (!confirmed) return;
+        await executeBatchDelete(selectedNames, { force });
+      });
+    });
+  };
+
+  const bindBatchRowSelection = (listEl, visibleItems) => {
+    const visibleDeletableNames = visibleItems.filter(isBranchDeletable).map((b) => b.name);
+    listEl.querySelectorAll('.br-item.is-selectable').forEach((row) => {
+      row.addEventListener('click', (e) => {
+        const br = row.dataset.branch;
+        if (!br) return;
+
+        if (e.shiftKey && ui.lastClicked && ui.lastClicked !== br) {
+          const idxA = visibleDeletableNames.indexOf(ui.lastClicked);
+          const idxB = visibleDeletableNames.indexOf(br);
+          if (idxA !== -1 && idxB !== -1) {
+            const [start, end] = idxA < idxB ? [idxA, idxB] : [idxB, idxA];
+            const shouldSelect = !ui.selected.has(br);
+            for (let i = start; i <= end; i += 1) {
+              if (shouldSelect) ui.selected.add(visibleDeletableNames[i]);
+              else ui.selected.delete(visibleDeletableNames[i]);
+            }
+            ui.lastClicked = br;
+            updateLocalBranchesView();
+            return;
+          }
+        }
+
+        if (ui.selected.has(br)) ui.selected.delete(br);
+        else ui.selected.add(br);
+        ui.lastClicked = br;
+        updateLocalBranchesView();
+      });
+    });
+  };
+
+  const updateLocalBranchesView = () => {
+    const visible = getFilteredLocal();
+    const listEl = $('local-branches-list');
+    const barEl = $('branch-batch-bar');
+    if (listEl) {
+      listEl.innerHTML = renderLocalRows(visible);
+      if (ui.batchMode) bindBatchRowSelection(listEl, visible);
+      else bindBranchRowActions(listEl);
+    }
+    if (barEl && ui.batchMode) {
+      barEl.innerHTML = renderBatchBarHtml(visible);
+      bindBatchBarEvents(visible);
+    }
+  };
+
+  $('btn-toggle-batch-delete')?.addEventListener('click', () => {
+    ui.batchMode = !ui.batchMode;
+    if (!ui.batchMode) {
+      ui.selected.clear();
+      ui.lastClicked = null;
+      ui.lastBatchResult = null;
+    }
+    renderWorktreesAndBranches();
+  });
+
+  $('btn-dismiss-batch-result')?.addEventListener('click', () => {
+    ui.lastBatchResult = null;
+    renderWorktreesAndBranches();
+  });
+
+  $('btn-retry-force-delete')?.addEventListener('click', () => {
+    const btn = $('btn-retry-force-delete');
+    withActionGuard('batch-force-del-branches', btn, async () => {
+      const unmergedNames = (ui.lastBatchResult?.failed || [])
+        .filter((f) => f.reason === 'unmerged' && localMap.has(f.branch))
+        .map((f) => f.branch);
+      if (unmergedNames.length === 0) return;
+      const branchObjs = unmergedNames.map((n) => localMap.get(n)).filter(Boolean);
+      const { confirmed } = await confirmBatchDeleteModal({ branchObjs, forceOnly: true });
+      if (!confirmed) return;
+      await executeBatchDelete(unmergedNames, { force: true });
+    });
+  });
+
+  const localFilterEl = $('local-branch-filter');
+  if (localFilterEl) {
+    localFilterEl.addEventListener('input', (e) => {
+      ui.localFilter = e.target.value;
+      updateLocalBranchesView();
+    });
+  }
 
   const remoteFilterEl = $('remote-branch-filter');
   if (remoteFilterEl) {
     remoteFilterEl.addEventListener('input', (e) => {
-      const q = e.target.value.trim().toLowerCase();
-      const filtered = q ? remoteBranches.filter((b) => b.name.toLowerCase().includes(q)) : remoteBranches;
+      ui.remoteFilter = e.target.value;
       const listEl = $('remote-branches-list');
-      listEl.innerHTML = renderRemoteRows(filtered) || '<div class="empty-desc">无匹配远程分支</div>';
+      listEl.innerHTML = renderRemoteRows(getFilteredRemote());
       bindBranchRowActions(listEl);
     });
   }
@@ -1414,23 +2024,33 @@ function renderWorktreesAndBranches() {
     );
   });
 
-  bindBranchRowActions(el);
+  // Bind initial lists
+  const localListEl = $('local-branches-list');
+  if (localListEl) {
+    if (ui.batchMode) bindBatchRowSelection(localListEl, initialFilteredLocal);
+    else bindBranchRowActions(localListEl);
+  }
+  if (ui.batchMode) {
+    bindBatchBarEvents(initialFilteredLocal);
+  }
+  const remoteListEl = $('remote-branches-list');
+  if (remoteListEl) {
+    bindBranchRowActions(remoteListEl);
+  }
 
-  el.querySelectorAll('.act-del-br').forEach((btn) => {
-    btn.addEventListener('click', () =>
-      withActionGuard(`delbr:${btn.dataset.branch}`, btn, async () => {
-        const br = btn.dataset.branch;
-        const ok = await confirmModal({
-          title: '确认安全删除本地分支',
-          html: `确定使用 <code>git branch -d</code> 删除分支 <b>${escapeHtml(br)}</b> 吗？（若包含未合并提交会被安全阻止）`,
-          confirmLabel: '删除分支',
-        });
-        if (ok) {
-          await runWriteAction('/api/delete-branch', { branch: br }, `已删除分支 ${br}`);
-        }
-      })
-    );
-  });
+  // Restore scroll & filter input focus
+  if (viewport) viewport.scrollTop = prevScrollTop;
+  if (activeId === 'local-branch-filter' || activeId === 'remote-branch-filter') {
+    const restored = $(activeId);
+    if (restored) {
+      restored.focus();
+      if (activeSelStart !== null && activeSelEnd !== null) {
+        try {
+          restored.setSelectionRange(activeSelStart, activeSelEnd);
+        } catch {}
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2265,6 +2885,20 @@ function wireEvents() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       checkWorkspaceChanges();
+    }
+  });
+
+  // Esc exits batch branch deletion mode when no modal is open
+  document.addEventListener('keydown', (e) => {
+    if (isImeKeyEvent(e) || e.key !== 'Escape') return;
+    if (!$('confirm-modal')?.hidden || !$('branch-modal')?.hidden || !$('dir-picker-modal')?.hidden) return;
+    if (state.activeTab === 'worktrees' && state.branchUi.batchMode) {
+      e.preventDefault();
+      state.branchUi.batchMode = false;
+      state.branchUi.selected.clear();
+      state.branchUi.lastClicked = null;
+      state.branchUi.lastBatchResult = null;
+      renderWorktreesAndBranches();
     }
   });
 }

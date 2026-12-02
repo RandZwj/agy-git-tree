@@ -11,6 +11,7 @@ import {
   computeGraphLayout,
   createBranch,
   deleteBranch,
+  deleteBranches,
   discardWorkingFile,
   discoverRepos,
   fetchRepo,
@@ -307,12 +308,15 @@ describe('git-tree git-service test suite', () => {
     assert.equal((await getWorkingChanges(repoB)).untracked.length, 1);
     rmSync(join(repoB, 'stash-me.txt'));
 
-    // Create source branch with unique commit, then create target branch, cherry-pick, switch back, merge, delete (-d)
+    // Create source branch with unique commits, then cherry-pick only the first one so feat/cp-source stays unmerged
     await createBranch(repoB, 'feat/cp-source');
     writeFileSync(join(repoB, 'cherry.txt'), 'cherry-picked\n', 'utf8');
     await stageFiles(repoB, ['cherry.txt']);
     await commitChanges(repoB, 'feat: cherry source');
     const cpHash = git(repoB, ['rev-parse', 'HEAD']);
+    writeFileSync(join(repoB, 'cherry-extra.txt'), 'unmerged extra\n', 'utf8');
+    await stageFiles(repoB, ['cherry-extra.txt']);
+    await commitChanges(repoB, 'feat: extra unmerged commit');
     await switchBranch(repoB, 'main');
 
     await createBranch(repoB, 'feat/cp-test');
@@ -325,6 +329,87 @@ describe('git-tree git-service test suite', () => {
     const delRes = await deleteBranch(repoB, 'feat/cp-test');
     assert.equal(delRes.ok, true);
     await assert.rejects(() => deleteBranch(repoB, 'feat/cp-source'), /not fully merged/);
+  });
+
+  it('reports merged/worktree/gone metadata and supports safe & force batch branch deletion', async () => {
+    // Prepare branches in repoA:
+    // - batch/merged-1, batch/merged-2: merged into main
+    // - batch/unmerged-1, batch/unmerged-2: unmerged commits
+    // - batch/gone-1: tracked remote branch later deleted on origin (upstreamGone)
+    // - hotfix/v1: already checked out in worktreeDir (inOtherWorktree)
+    git(repoA, ['branch', 'batch/merged-1', 'main']);
+    git(repoA, ['branch', 'batch/merged-2', 'main']);
+
+    git(repoA, ['switch', '-c', 'batch/gone-1', 'main']);
+    git(repoA, ['push', '-u', 'origin', 'batch/gone-1']);
+    git(repoA, ['switch', 'main']);
+    git(repoA, ['push', 'origin', '--delete', 'batch/gone-1']);
+    git(repoA, ['fetch', '--prune', 'origin']);
+
+    git(repoA, ['switch', '-c', 'batch/unmerged-1', 'main']);
+    writeFileSync(join(repoA, 'unmerged-1.txt'), 'wip 1\n', 'utf8');
+    git(repoA, ['add', 'unmerged-1.txt']);
+    git(repoA, ['commit', '-m', 'wip: unmerged 1']);
+
+    git(repoA, ['switch', '-c', 'batch/unmerged-2', 'main']);
+    writeFileSync(join(repoA, 'unmerged-2.txt'), 'wip 2\n', 'utf8');
+    git(repoA, ['add', 'unmerged-2.txt']);
+    git(repoA, ['commit', '-m', 'wip: unmerged 2']);
+    git(repoA, ['switch', 'main']);
+
+    const infoBefore = await getBranches(repoA);
+    const byName = new Map(infoBefore.local.map((b) => [b.name, b]));
+    assert.equal(byName.get('batch/merged-1')?.merged, true);
+    assert.equal(byName.get('batch/unmerged-1')?.merged, false);
+    assert.equal(byName.get('batch/gone-1')?.upstreamGone, true);
+    assert.equal(byName.get('hotfix/v1')?.inOtherWorktree, true);
+    assert.equal(byName.get('main')?.inOtherWorktree, false);
+
+    // Reject empty & flag injection before mutating any branch
+    await assert.rejects(() => deleteBranches(repoA, []), /至少选择/);
+    await assert.rejects(() => deleteBranches(repoA, ['batch/merged-1', '--force']), /非法/);
+    assert.ok((await getBranches(repoA)).local.some((b) => b.name === 'batch/merged-1'));
+
+    // Safe batch delete (-d): deletes merged + gone, safely blocks unmerged, current, worktree, missing
+    const safeRes = await deleteBranches(
+      repoA,
+      [
+        'batch/merged-1',
+        'batch/merged-2',
+        'batch/merged-1', // duplicate should be deduplicated
+        'batch/gone-1',
+        'batch/unmerged-1',
+        'main',
+        'hotfix/v1',
+        'batch/does-not-exist',
+      ],
+      { force: false }
+    );
+    assert.equal(safeRes.ok, true);
+    assert.equal(safeRes.force, false);
+    assert.deepEqual(safeRes.deleted, ['batch/merged-1', 'batch/merged-2', 'batch/gone-1']);
+
+    const failedByBranch = new Map(safeRes.failed.map((f) => [f.branch, f]));
+    assert.equal(failedByBranch.get('batch/unmerged-1')?.reason, 'unmerged');
+    assert.equal(failedByBranch.get('main')?.reason, 'current');
+    assert.equal(failedByBranch.get('hotfix/v1')?.reason, 'worktree');
+    assert.equal(failedByBranch.get('batch/does-not-exist')?.reason, 'not_found');
+    assert.equal(safeRes.branches.local.some((b) => b.name === 'batch/merged-1'), false);
+    assert.equal(safeRes.branches.local.some((b) => b.name === 'batch/unmerged-1'), true);
+
+    // Force batch delete (-D): removes unmerged while still protecting current & worktree
+    const forceRes = await deleteBranches(repoA, ['batch/unmerged-1', 'hotfix/v1', 'main'], { force: true });
+    assert.equal(forceRes.ok, true);
+    assert.equal(forceRes.force, true);
+    assert.deepEqual(forceRes.deleted, ['batch/unmerged-1']);
+    assert.equal(forceRes.failed.length, 2);
+    assert.equal(forceRes.branches.local.some((b) => b.name === 'batch/unmerged-1'), false);
+
+    // Single force delete (-D)
+    const singleForceRes = await deleteBranch(repoA, 'batch/unmerged-2', { force: true });
+    assert.equal(singleForceRes.ok, true);
+    assert.equal(singleForceRes.force, true);
+    assert.equal((await getBranches(repoA)).local.some((b) => b.name === 'batch/unmerged-2'), false);
   });
 
   it('rejects flag/path injection and respects .git/index.lock', async () => {

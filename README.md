@@ -13,7 +13,7 @@ A native-style, zero-dependency **Sidecar UI plugin** for **Google Antigravity**
   - Fetch / Fetch All / Pull / Push
   - Stage / Unstage / Commit / Commit & Push / Soft Undo (`HEAD~1`)
   - Stash Push & Pop
-  - Branch Switch / Create / Merge / Safe Delete (`git branch -d`) / Cherry-pick
+  - Branch Switch / Create / Merge / Safe Delete & Batch Delete (`git branch -d`, opt-in `-D`) / Cherry-pick
   - Discard untracked files safely to Trash (never `rm -rf`, no `reset --hard`, no `push --force`)
 - **Worktrees & HEAD Drift Monitor / Worktree 与 HEAD 漂移监控**：Inspect linked worktrees and get alerted when HEAD moves externally.
 - **Ask Agent Integration / Ask Agent 联动**：Send file/commit review context directly to the Antigravity agent.

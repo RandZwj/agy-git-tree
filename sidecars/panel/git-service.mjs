@@ -613,12 +613,22 @@ export async function getBranches(repoRoot) {
   if (!ctx.isGitRepo) throw new Error('非 Git 仓库');
   const root = ctx.repoRoot;
   const fmt =
-    '%(HEAD)\x1f%(refname)\x1f%(refname:short)\x1f%(symref)\x1f%(objectname:short)\x1f%(upstream:short)\x1f%(upstream:track,nobracket)\x1f%(committerdate:relative)\x1f%(subject)';
+    '%(HEAD)\x1f%(refname)\x1f%(refname:short)\x1f%(symref)\x1f%(objectname:short)\x1f%(upstream:short)\x1f%(upstream:track,nobracket)\x1f%(committerdate:relative)\x1f%(worktreepath)\x1f%(subject)';
 
-  const [localRes, remoteFilter] = await Promise.all([
+  const [localRes, mergedRes, remoteFilter] = await Promise.all([
     runGit(root, ['for-each-ref', `--format=${fmt}`, '--sort=-committerdate', 'refs/heads']),
+    runGit(root, ['for-each-ref', '--merged=HEAD', '--format=%(refname:short)', 'refs/heads']).catch(() => ({
+      stdout: '',
+    })),
     getRemoteRefFilter(root),
   ]);
+
+  const mergedSet = new Set(
+    (mergedRes.stdout || '')
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
 
   const remotePrefixes =
     remoteFilter.configuredRemotes.length > 0
@@ -636,20 +646,37 @@ export async function getBranches(repoRoot) {
       .split('\n')
       .filter(Boolean)
       .map((line) => {
-        const [headMark, fullRef, shortName, symref, hash, upstream, track, relDate, ...subjParts] =
-          line.split('\x1f');
+        const [
+          headMark,
+          fullRef,
+          shortName,
+          symref,
+          hash,
+          upstream,
+          track,
+          relDate,
+          worktreePath,
+          ...subjParts
+        ] = line.split('\x1f');
         const name =
           isRemote && fullRef?.startsWith('refs/remotes/')
             ? fullRef.slice('refs/remotes/'.length)
             : shortName;
+        const isCurrent = headMark === '*';
+        const wtPath = isRemote ? '' : worktreePath || '';
+        const cleanTrack = track || '';
         return {
-          current: headMark === '*',
+          current: isCurrent,
           fullRef: fullRef || '',
           symref: symref || '',
           name,
           hash,
           upstream: upstream || '',
-          track: track || '',
+          track: cleanTrack,
+          upstreamGone: !isRemote && /\bgone\b/i.test(cleanTrack),
+          merged: !isRemote && mergedSet.has(name),
+          worktreePath: wtPath,
+          inOtherWorktree: !isRemote && !isCurrent && Boolean(wtPath),
           relDate: relDate || '',
           subject: subjParts.join('\x1f'),
           isRemote,
@@ -1330,11 +1357,79 @@ export async function createBranch(repoRoot, name, startPoint = '') {
   });
 }
 
-export async function deleteBranch(repoRoot, branch) {
+function classifyBranchDeleteError(msg) {
+  if (/not fully merged/i.test(msg)) return 'unmerged';
+  if (/used by worktree|checked out at/i.test(msg)) return 'worktree';
+  if (/not found/i.test(msg)) return 'not_found';
+  return 'other';
+}
+
+export async function deleteBranch(repoRoot, branch, { force = false } = {}) {
   const safe = assertSafeRef(branch);
   return withRepoWriteLock(repoRoot, async (root) => {
-    await runGit(root, ['branch', '-d', '--', safe]);
-    return { ok: true, summary: await getRepoSummary(root) };
+    await runGit(root, ['branch', force ? '-D' : '-d', '--', safe]);
+    return { ok: true, force: Boolean(force), summary: await getRepoSummary(root) };
+  });
+}
+
+export async function deleteBranches(repoRoot, branches, { force = false } = {}) {
+  if (!Array.isArray(branches) || branches.length === 0) {
+    throw new Error('请至少选择一个要删除的本地分支');
+  }
+  const uniqueBranches = [];
+  const seen = new Set();
+  for (const raw of branches) {
+    const safe = assertSafeRef(raw);
+    if (!seen.has(safe)) {
+      seen.add(safe);
+      uniqueBranches.push(safe);
+    }
+  }
+
+  return withRepoWriteLock(repoRoot, async (root) => {
+    const beforeBranches = await getBranches(root);
+    const localMap = new Map((beforeBranches.local || []).map((b) => [b.name, b]));
+
+    const deleted = [];
+    const failed = [];
+    const flag = force ? '-D' : '-d';
+
+    for (const branch of uniqueBranches) {
+      const info = localMap.get(branch);
+      if (!info) {
+        failed.push({ branch, reason: 'not_found', error: `本地分支 ${branch} 不存在` });
+        continue;
+      }
+      if (info.current) {
+        failed.push({ branch, reason: 'current', error: '无法删除当前所在分支' });
+        continue;
+      }
+      if (info.inOtherWorktree) {
+        failed.push({ branch, reason: 'worktree', error: '该分支已在其他 Worktree 中检出，无法删除' });
+        continue;
+      }
+      try {
+        await runGit(root, ['branch', flag, '--', branch]);
+        deleted.push(branch);
+      } catch (err) {
+        const msg = String(err?.stderr?.trim() || err?.message || err || '删除失败');
+        failed.push({
+          branch,
+          reason: classifyBranchDeleteError(msg),
+          error: msg,
+        });
+      }
+    }
+
+    const [summary, updatedBranches] = await Promise.all([getRepoSummary(root), getBranches(root)]);
+    return {
+      ok: true,
+      force: Boolean(force),
+      deleted,
+      failed,
+      summary,
+      branches: updatedBranches,
+    };
   });
 }
 

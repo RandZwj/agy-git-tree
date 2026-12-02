@@ -9,6 +9,7 @@ import {
   commitChanges,
   createBranch,
   deleteBranch,
+  deleteBranches,
   discardWorkingFile,
   discoverRepos,
   fetchRepo,
@@ -247,7 +248,12 @@ app.api(
 
 app.api(
   '/api/delete-branch',
-  wrapApi(async (data) => deleteBranch(data.repoRoot, data.branch))
+  wrapApi(async (data) => deleteBranch(data.repoRoot, data.branch, { force: Boolean(data.force) }))
+);
+
+app.api(
+  '/api/delete-branches',
+  wrapApi(async (data) => deleteBranches(data.repoRoot, data.branches, { force: Boolean(data.force) }))
 );
 
 app.api(

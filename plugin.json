@@ -1,7 +1,7 @@
 {
   "name": "agy-git-tree",
   "displayName": "Git Tree",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Native-style multi-repo Git workbench for Antigravity: interactive commit graph, working tree diff viewer, safe Git actions, worktrees, and HEAD drift monitor.",
   "logo": "assets/logo.svg",
   "author": {
